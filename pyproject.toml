@@ -1,0 +1,14 @@
+[project]
+name = "nse-trending-screener"
+version = "1.0.0"
+dependencies = [
+    "flet>=0.25.0",
+    "requests",
+    "numpy",
+    "pandas",
+    "matplotlib",
+]
+
+[tool.flet]
+org = "com.custom"
+product = "NSE Trending Screener"
