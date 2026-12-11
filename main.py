@@ -4,6 +4,7 @@ import os
 import threading
 import time
 import flet as ft
+from PIL import Image
 
 os.environ.setdefault(
     "MPLCONFIGDIR",
@@ -151,7 +152,6 @@ def cluster_levels(levels, tol=0.018):
       clusters[-1].append(val)
     else:
       clusters.append([val])
-  # Rank by touch count, then average price
   ranked = sorted(clusters, key=lambda c: len(c), reverse=True)
   return [float(np.mean(c)) for c in ranked]
 
@@ -167,11 +167,8 @@ def draw_sr_and_trendlines(ax, df, draw_sr=True, draw_trend=True):
   p_highs, p_lows = find_pivots(h, l, window=win)
 
   if draw_sr:
-    res_candidates = [v for _, v in p_highs if v >= last_close * 0.98]
-    sup_candidates = [v for _, v in p_lows if v <= last_close * 1.02]
-
-    res_levels = cluster_levels(res_candidates)[:2]
-    sup_levels = cluster_levels(sup_candidates)[:2]
+    res_levels = cluster_levels([v for _, v in p_highs if v >= last_close * 0.98])[:2]
+    sup_levels = cluster_levels([v for _, v in p_lows if v <= last_close * 1.02])[:2]
 
     for lvl in res_levels:
       ax.axhline(lvl, color="#d32f2f", linestyle="--", linewidth=0.95, alpha=0.75)
@@ -183,7 +180,6 @@ def draw_sr_and_trendlines(ax, df, draw_sr=True, draw_trend=True):
 
   if draw_trend:
     x_all = np.arange(n)
-    # Uptrend line connecting two recent major pivot lows
     if len(p_lows) >= 2:
       p1, p2 = p_lows[-2], p_lows[-1]
       if p2[0] > p1[0]:
@@ -192,7 +188,6 @@ def draw_sr_and_trendlines(ax, df, draw_sr=True, draw_trend=True):
         mask = x_all >= p1[0]
         ax.plot(x_all[mask], y_line[mask], color="#00897b", linestyle="-.", linewidth=1.2, alpha=0.85)
 
-    # Downtrend / resistance trendline connecting two recent major pivot highs
     if len(p_highs) >= 2:
       p1, p2 = p_highs[-2], p_highs[-1]
       if p2[0] > p1[0]:
@@ -201,7 +196,6 @@ def draw_sr_and_trendlines(ax, df, draw_sr=True, draw_trend=True):
         mask = x_all >= p1[0]
         ax.plot(x_all[mask], y_line[mask], color="#e53935", linestyle="-.", linewidth=1.2, alpha=0.85)
 
-  # Keep y-axis tight around candles so extended trendlines never squash the chart
   y_min, y_max = float(np.min(l)), float(np.max(h))
   pad = (y_max - y_min) * 0.06
   ax.set_ylim(y_min - pad, y_max + pad)
@@ -288,7 +282,7 @@ def screen_stock(ticker, p):
 
 
 # ==========================================
-# FAST VECTORIZED VERTICAL CHART RENDERER
+# FAST VECTORIZED VERTICAL CHART & PDF EXPORT
 # ==========================================
 def draw_candles(ax, df, title, p):
   if df.empty or len(df) < 10:
@@ -390,14 +384,38 @@ def generate_vertical_chart(ticker, metrics, p, save_dir):
   return out_path, img_bytes
 
 
+def export_chart_book_pdf(shortlisted_items, watchlist_name):
+  if not shortlisted_items:
+    return None
+  save_dir = get_writable_save_dir("ChartBooks")
+  if not save_dir:
+    return None
+
+  date_tag = datetime.now().strftime("%d%b")
+  pdf_name = f"{watchlist_name}_Breakouts_{date_tag}.pdf"
+  pdf_path = os.path.join(save_dir, pdf_name)
+
+  pil_pages = [Image.open(io.BytesIO(item["bytes"])).convert("RGB") for item in shortlisted_items]
+  pil_pages[0].save(
+      pdf_path,
+      "PDF",
+      resolution=130.0,
+      save_all=True,
+      append_images=pil_pages[1:],
+  )
+  return pdf_path
+
+
 # ==========================================
-# NATIVE ANDROID FLET 1.0 UI (PORTRAIT-FIRST)
+# NATIVE ANDROID FLET 1.0 UI
 # ==========================================
 def main(page: ft.Page):
   page.title = "NSE Trending Screener"
   page.theme_mode = ft.ThemeMode.LIGHT
   page.scroll = ft.ScrollMode.AUTO
   page.padding = 14
+
+  state = {"charts": [], "idx": 0, "shortlist": [], "watchlist": "NIFTY500", "range_tag": "1-50"}
 
   # Watchlist & Batch Range Controls
   dd_watch = ft.Dropdown(
@@ -422,7 +440,7 @@ def main(page: ft.Page):
   btn_next = ft.Button("Next Batch →", on_click=on_next_batch, height=44)
   btn_reset = ft.Button("Reset #1", on_click=on_reset_batch, height=44)
 
-  # Multi-Timeframe RSI (1 per row so always visible in Portrait mode)
+  # Multi-Timeframe RSI (Portrait-friendly)
   cb_rsi_1d = ft.Checkbox(label="Daily (1D) RSI >", value=True)
   tf_rsi_1d = ft.TextField(value="55", width=85, keyboard_type=ft.KeyboardType.NUMBER)
   cb_rsi_1w = ft.Checkbox(label="Weekly (1W) RSI >", value=True)
@@ -453,24 +471,166 @@ def main(page: ft.Page):
   tf_brk_m = ft.TextField(label="Mult", value="1.05", width=75, keyboard_type=ft.KeyboardType.NUMBER)
   tf_brk_d = ft.TextField(label="Days", value="200", width=85, keyboard_type=ft.KeyboardType.NUMBER)
 
-  # Chart Timeframes & Auto S/R + Trendlines
+  # Chart Timeframes, S/R, Trendlines & Direct PNG Folder Save
   cb_1h = ft.Checkbox(label="1H", value=True)
   cb_1d = ft.Checkbox(label="1D (2Y)", value=True)
   cb_1w = ft.Checkbox(label="1W (5Y)", value=True)
   cb_1m = ft.Checkbox(label="1M", value=True)
   cb_sr = ft.Checkbox(label="Support & Resistance", value=True)
   cb_trend = ft.Checkbox(label="Auto Trendlines", value=True)
+  cb_save_png = ft.Checkbox(label="Save All PNGs to Folder", value=True)
   tf_1h_bars = ft.TextField(label="1H Bars", value="250", width=105, keyboard_type=ft.KeyboardType.NUMBER)
 
   status_txt = ft.Text("", size=13, weight=ft.FontWeight.W_500)
   pbar = ft.ProgressBar(value=0, visible=False)
-  results_col = ft.Column(spacing=12)
+  results_col = ft.Column(spacing=10)
 
+  # ==========================================
+  # OPTIONAL SWIPEABLE GALLERY & PDF ADD-ON
+  # ==========================================
+  gallery_header = ft.Text("", size=16, weight=ft.FontWeight.BOLD)
+  gallery_sub = ft.Text("", size=12)
+  gallery_img = ft.Image(src=b"", fit=ft.BoxFit.CONTAIN, visible=False)
+  shortlist_txt = ft.Text("Shortlisted (0): None yet", size=12, weight=ft.FontWeight.W_500)
+  action_status_txt = ft.Text("", size=12)
+
+  def refresh_gallery():
+    charts = state["charts"]
+    idx = state["idx"]
+    sl_syms = [x["sym"] for x in state["shortlist"]]
+    shortlist_txt.value = f"Shortlisted ({len(sl_syms)}): {', '.join(sl_syms) if sl_syms else 'None yet'}"
+    btn_export_pdf.disabled = len(state["shortlist"]) == 0
+
+    if not charts:
+      gallery_container.visible = False
+    elif idx >= len(charts):
+      gallery_header.value = f"Review Complete ({len(charts)}/{len(charts)})"
+      gallery_sub.value = "Tap 'Export Chart Book (PDF)' below or 'Review Again'."
+      gallery_img.visible = False
+      btn_discard.disabled = True
+      btn_shortlist.disabled = True
+    else:
+      item = charts[idx]
+      gallery_header.value = f"{idx + 1}/{len(charts)} — {item['sym']} (₹{item['metrics']['Close']})"
+      gallery_sub.value = "Swipe Right = Shortlist | Swipe Left = Discard\n" + " | ".join(
+          f"{k}:{v}" for k, v in item["metrics"].items() if k != "Close"
+      )
+      gallery_img.src = item["bytes"]
+      gallery_img.visible = True
+      btn_discard.disabled = False
+      btn_shortlist.disabled = False
+    page.update()
+
+  def decide_current(keep: bool):
+    if state["idx"] < len(state["charts"]):
+      item = state["charts"][state["idx"]]
+      if keep and all(x["sym"] != item["sym"] for x in state["shortlist"]):
+        state["shortlist"].append(item)
+      state["idx"] += 1
+      refresh_gallery()
+
+  def on_swipe(e: ft.DragEndEvent):
+    vel = getattr(e, "primary_velocity", 0) or 0
+    if vel > 150:
+      decide_current(True)
+    elif vel < -150:
+      decide_current(False)
+
+  def on_toggle_gallery(e):
+    gallery_container.visible = not gallery_container.visible
+    btn_toggle_gallery.text = "Hide Swipe Gallery" if gallery_container.visible else "Open Swipe Gallery (Add-On)"
+    if gallery_container.visible:
+      refresh_gallery()
+    page.update()
+
+  def on_save_all_pngs(e):
+    if not state["charts"]:
+      return
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    folder = f"TrendingCharts_{state['watchlist']}_{state['range_tag']}_{stamp}"
+    save_dir = get_writable_save_dir(folder)
+    if not save_dir:
+      action_status_txt.value = "Could not access mobile storage."
+      page.update()
+      return
+    saved_cnt = 0
+    for item in state["charts"]:
+      try:
+        with open(os.path.join(save_dir, f"{item['sym']}_vertical.png"), "wb") as f:
+          f.write(item["bytes"])
+        saved_cnt += 1
+      except Exception:
+        pass
+    action_status_txt.value = f"Saved {saved_cnt} PNG images to:\n{save_dir}"
+    page.update()
+
+  def on_export_pdf(e):
+    if not state["shortlist"]:
+      action_status_txt.value = "Shortlist at least 1 stock in Swipe Gallery first."
+      page.update()
+      return
+    action_status_txt.value = "Generating Chart Book PDF..."
+    page.update()
+    try:
+      pdf_path = export_chart_book_pdf(state["shortlist"], state["watchlist"])
+      action_status_txt.value = f"Chart Book PDF saved:\n{pdf_path}" if pdf_path else "Could not write PDF."
+    except Exception as ex:
+      action_status_txt.value = f"PDF Error: {ex}"
+    page.update()
+
+  btn_toggle_gallery = ft.Button("Open Swipe Gallery (Add-On)", on_click=on_toggle_gallery, height=44)
+  btn_save_pngs = ft.Button("Save All PNGs Now", icon=ft.Icons.DOWNLOAD, on_click=on_save_all_pngs, height=44)
+  addon_bar = ft.Row([btn_toggle_gallery, btn_save_pngs], wrap=True, visible=False)
+
+  btn_discard = ft.Button("✕ Discard", on_click=lambda e: decide_current(False), height=44)
+  btn_shortlist = ft.Button("✓ Shortlist", on_click=lambda e: decide_current(True), height=44)
+  btn_review = ft.Button("Review Again", on_click=lambda e: (state.update({"idx": 0}), refresh_gallery()), height=40)
+  btn_export_pdf = ft.Button(
+      "Export Chart Book (PDF)",
+      icon=ft.Icons.PICTURE_AS_PDF,
+      on_click=on_export_pdf,
+      disabled=True,
+      width=360,
+      height=46,
+  )
+
+  swipe_card = ft.GestureDetector(
+      on_horizontal_drag_end=on_swipe,
+      content=ft.Container(
+          padding=8,
+          border=ft.border.all(1, "#cbd5e1"),
+          border_radius=10,
+          content=ft.Column([gallery_header, gallery_sub, gallery_img], spacing=6),
+      ),
+  )
+
+  gallery_container = ft.Column(
+      visible=False,
+      spacing=10,
+      controls=[
+          swipe_card,
+          ft.Row([btn_discard, btn_shortlist, btn_review], wrap=True),
+          shortlist_txt,
+          btn_export_pdf,
+      ],
+  )
+
+  # ==========================================
+  # SCAN WORKER
+  # ==========================================
   def run_scan(e):
     btn_scan.disabled = True
     pbar.visible = True
     pbar.value = 0
     results_col.controls.clear()
+    state["charts"] = []
+    state["idx"] = 0
+    state["shortlist"] = []
+    state["watchlist"] = dd_watch.value
+    gallery_container.visible = False
+    btn_toggle_gallery.text = "Open Swipe Gallery (Add-On)"
+    addon_bar.visible = False
+    action_status_txt.value = ""
     status_txt.value = "Fetching NSE watchlist..."
     page.update()
 
@@ -509,6 +669,7 @@ def main(page: ft.Page):
             "plot_1m": cb_1m.value,
             "draw_sr": cb_sr.value,
             "draw_trend": cb_trend.value,
+            "save_png": cb_save_png.value,
             "1h_bars": int(tf_1h_bars.value or 250),
         }
 
@@ -521,6 +682,7 @@ def main(page: ft.Page):
 
         tickers = all_tickers[start_idx : start_idx + limit] if limit > 0 else all_tickers[start_idx:]
         end_num = start_idx + len(tickers)
+        state["range_tag"] = f"{start_num}-{end_num}"
 
         matches = []
         for i, t in enumerate(tickers, 1):
@@ -534,7 +696,7 @@ def main(page: ft.Page):
             time.sleep(0.2)
 
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        save_dir = get_writable_save_dir(f"TrendingCharts_{p['watchlist']}_{start_num}-{end_num}_{stamp}")
+        save_dir = get_writable_save_dir(f"TrendingCharts_{p['watchlist']}_{start_num}-{end_num}_{stamp}") if p["save_png"] else None
 
         if not matches:
           status_txt.value = f"No matches in #{start_num}–{end_num} of {total_n}. Tap 'Next Batch →' to scan further."
@@ -546,6 +708,7 @@ def main(page: ft.Page):
             page.update()
             path, img_bytes = generate_vertical_chart(t, m, p, save_dir)
             if img_bytes:
+              state["charts"].append({"sym": sym, "metrics": m, "bytes": img_bytes})
               results_col.controls.append(
                   ft.ExpansionTile(
                       title=ft.Text(f"{sym} — ₹{m['Close']}", weight=ft.FontWeight.BOLD),
@@ -554,8 +717,10 @@ def main(page: ft.Page):
                   )
               )
               page.update()
-          loc = save_dir if save_dir else "In-app view only"
-          status_txt.value = f"Done (#{start_num}–{end_num}/{total_n})! {len(matches)} charts ready.\nTap 'Next Batch →' for next set.\nSaved: {loc}"
+
+          addon_bar.visible = True
+          loc = save_dir if save_dir else "In-app view only (tap 'Save All PNGs Now' to download)"
+          status_txt.value = f"Done (#{start_num}–{end_num}/{total_n})! {len(matches)} charts ready.\nPNG Folder: {loc}"
       except Exception as ex:
         status_txt.value = f"Error: {ex}"
       finally:
@@ -573,9 +738,21 @@ def main(page: ft.Page):
       height=48,
   )
 
+  disclaimer_banner = ft.Container(
+      padding=8,
+      border_radius=8,
+      bgcolor="#f1f5f9",
+      content=ft.Text(
+          "Disclaimer: Technical charting & screening utility for educational study only. No buy/sell advice or investment recommendations.",
+          size=11,
+          color="#475569",
+      ),
+  )
+
   page.add(
       ft.Container(height=18),
       ft.Text("NSE Trending Screener", size=22, weight=ft.FontWeight.BOLD),
+      disclaimer_banner,
       ft.Row([dd_watch]),
       ft.Row([tf_start, tf_limit], wrap=True),
       ft.Row([btn_next, btn_reset], wrap=True),
@@ -607,14 +784,23 @@ def main(page: ft.Page):
           title=ft.Text("Vertical Charts, S/R & Trendlines"),
           controls=[
               ft.Row([cb_1h, cb_1d, cb_1w, cb_1m], wrap=True),
-              ft.Row([cb_sr, cb_trend], wrap=True),
+              ft.Row([cb_sr, cb_trend, cb_save_png], wrap=True),
               tf_1h_bars,
           ],
       ),
       btn_scan,
       pbar,
       status_txt,
+      addon_bar,
+      action_status_txt,
+      gallery_container,
       results_col,
+      ft.Divider(),
+      ft.Text(
+          "Educational Use Only • Technical Charting Utility • Not SEBI-Registered Advice",
+          size=10.5,
+          color="#64748b",
+      ),
   )
 
 
