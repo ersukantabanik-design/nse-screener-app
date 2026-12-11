@@ -127,6 +127,89 @@ def get_writable_save_dir(folder_name):
   return None
 
 
+# ==========================================
+# SUPPORT, RESISTANCE & TRENDLINE DETECTION
+# ==========================================
+def find_pivots(highs, lows, window=5):
+  n = len(highs)
+  pivot_highs, pivot_lows = [], []
+  for i in range(window, n - window):
+    if highs[i] == np.max(highs[i - window : i + window + 1]):
+      pivot_highs.append((i, float(highs[i])))
+    if lows[i] == np.min(lows[i - window : i + window + 1]):
+      pivot_lows.append((i, float(lows[i])))
+  return pivot_highs, pivot_lows
+
+
+def cluster_levels(levels, tol=0.018):
+  if not levels:
+    return []
+  levels = sorted(levels)
+  clusters = [[levels[0]]]
+  for val in levels[1:]:
+    if abs(val - clusters[-1][-1]) / max(clusters[-1][-1], 1e-6) <= tol:
+      clusters[-1].append(val)
+    else:
+      clusters.append([val])
+  # Rank by touch count, then average price
+  ranked = sorted(clusters, key=lambda c: len(c), reverse=True)
+  return [float(np.mean(c)) for c in ranked]
+
+
+def draw_sr_and_trendlines(ax, df, draw_sr=True, draw_trend=True):
+  n = len(df)
+  if n < 20:
+    return
+  h = df["High"].values
+  l = df["Low"].values
+  last_close = float(df["Close"].iloc[-1])
+  win = max(3, min(10, n // 25))
+  p_highs, p_lows = find_pivots(h, l, window=win)
+
+  if draw_sr:
+    res_candidates = [v for _, v in p_highs if v >= last_close * 0.98]
+    sup_candidates = [v for _, v in p_lows if v <= last_close * 1.02]
+
+    res_levels = cluster_levels(res_candidates)[:2]
+    sup_levels = cluster_levels(sup_candidates)[:2]
+
+    for lvl in res_levels:
+      ax.axhline(lvl, color="#d32f2f", linestyle="--", linewidth=0.95, alpha=0.75)
+      ax.text(n - 1, lvl, f" R {lvl:.1f}", color="#d32f2f", fontsize=7.5, va="bottom", ha="right")
+
+    for lvl in sup_levels:
+      ax.axhline(lvl, color="#2e7d32", linestyle="--", linewidth=0.95, alpha=0.75)
+      ax.text(n - 1, lvl, f" S {lvl:.1f}", color="#2e7d32", fontsize=7.5, va="top", ha="right")
+
+  if draw_trend:
+    x_all = np.arange(n)
+    # Uptrend line connecting two recent major pivot lows
+    if len(p_lows) >= 2:
+      p1, p2 = p_lows[-2], p_lows[-1]
+      if p2[0] > p1[0]:
+        slope = (p2[1] - p1[1]) / (p2[0] - p1[0])
+        y_line = p1[1] + slope * (x_all - p1[0])
+        mask = x_all >= p1[0]
+        ax.plot(x_all[mask], y_line[mask], color="#00897b", linestyle="-.", linewidth=1.2, alpha=0.85)
+
+    # Downtrend / resistance trendline connecting two recent major pivot highs
+    if len(p_highs) >= 2:
+      p1, p2 = p_highs[-2], p_highs[-1]
+      if p2[0] > p1[0]:
+        slope = (p2[1] - p1[1]) / (p2[0] - p1[0])
+        y_line = p1[1] + slope * (x_all - p1[0])
+        mask = x_all >= p1[0]
+        ax.plot(x_all[mask], y_line[mask], color="#e53935", linestyle="-.", linewidth=1.2, alpha=0.85)
+
+  # Keep y-axis tight around candles so extended trendlines never squash the chart
+  y_min, y_max = float(np.min(l)), float(np.max(h))
+  pad = (y_max - y_min) * 0.06
+  ax.set_ylim(y_min - pad, y_max + pad)
+
+
+# ==========================================
+# SCREENING ENGINE
+# ==========================================
 def screen_stock(ticker, p):
   df_1d = fetch_ohlcv(ticker, "3y" if p["use_brk_high"] else "2y", "1d")
   if df_1d.empty or len(df_1d) < 30:
@@ -214,8 +297,7 @@ def draw_candles(ax, df, title, p):
 
   x = np.arange(len(df))
   o, h, l, c = df["Open"].values, df["High"].values, df["Low"].values, df["Close"].values
-  up = c >= o
-  colors = np.where(up, "#26a69a", "#ef5350")
+  colors = np.where(c >= o, "#26a69a", "#ef5350")
   bottoms = np.minimum(o, c)
   heights = np.maximum(np.abs(c - o), (h - l) * 0.02)
 
@@ -241,6 +323,9 @@ def draw_candles(ax, df, title, p):
         ax.plot(x, s.values, color=col, lw=1.2, ls="--")
         handles.append(Line2D([0], [0], color=col, lw=1.4, ls="--", label=f"SMA{ln}: {v:.2f}"))
         tags.append(f"SMA{ln}={v:.2f}")
+
+  if p["draw_sr"] or p["draw_trend"]:
+    draw_sr_and_trendlines(ax, df, draw_sr=p["draw_sr"], draw_trend=p["draw_trend"])
 
   rv = safe_last(calc_rsi(close_s, p["rsi_len"]))
   if not np.isnan(rv):
@@ -306,7 +391,7 @@ def generate_vertical_chart(ticker, metrics, p, save_dir):
 
 
 # ==========================================
-# NATIVE ANDROID FLET 1.0 UI
+# NATIVE ANDROID FLET 1.0 UI (PORTRAIT-FIRST)
 # ==========================================
 def main(page: ft.Page):
   page.title = "NSE Trending Screener"
@@ -314,23 +399,40 @@ def main(page: ft.Page):
   page.scroll = ft.ScrollMode.AUTO
   page.padding = 14
 
+  # Watchlist & Batch Range Controls
   dd_watch = ft.Dropdown(
       label="Watchlist",
       value="NIFTY500",
       options=[ft.dropdown.Option("NIFTY500"), ft.dropdown.Option("NIFTY750"), ft.dropdown.Option("ALL_NSE")],
       expand=True,
   )
-  tf_limit = ft.TextField(label="Scan Limit (0=All)", value="50", width=140, keyboard_type=ft.KeyboardType.NUMBER)
+  tf_start = ft.TextField(label="Start #", value="1", width=95, keyboard_type=ft.KeyboardType.NUMBER)
+  tf_limit = ft.TextField(label="Batch (0=All)", value="50", width=115, keyboard_type=ft.KeyboardType.NUMBER)
 
-  cb_rsi_1d = ft.Checkbox(label="1D RSI >", value=True)
-  tf_rsi_1d = ft.TextField(value="55", width=75, keyboard_type=ft.KeyboardType.NUMBER)
-  cb_rsi_1w = ft.Checkbox(label="1W RSI >", value=True)
-  tf_rsi_1w = ft.TextField(value="50", width=75, keyboard_type=ft.KeyboardType.NUMBER)
-  cb_rsi_1m = ft.Checkbox(label="1M RSI >", value=True)
-  tf_rsi_1m = ft.TextField(value="55", width=75, keyboard_type=ft.KeyboardType.NUMBER)
-  cb_rsi_1h = ft.Checkbox(label="1H RSI >", value=False)
-  tf_rsi_1h = ft.TextField(value="50", width=75, keyboard_type=ft.KeyboardType.NUMBER)
+  def on_next_batch(e):
+    cur_start = max(1, int(tf_start.value or 1))
+    batch = max(1, int(tf_limit.value or 50))
+    tf_start.value = str(cur_start + batch)
+    page.update()
 
+  def on_reset_batch(e):
+    tf_start.value = "1"
+    page.update()
+
+  btn_next = ft.Button("Next Batch →", on_click=on_next_batch, height=44)
+  btn_reset = ft.Button("Reset #1", on_click=on_reset_batch, height=44)
+
+  # Multi-Timeframe RSI (1 per row so always visible in Portrait mode)
+  cb_rsi_1d = ft.Checkbox(label="Daily (1D) RSI >", value=True)
+  tf_rsi_1d = ft.TextField(value="55", width=85, keyboard_type=ft.KeyboardType.NUMBER)
+  cb_rsi_1w = ft.Checkbox(label="Weekly (1W) RSI >", value=True)
+  tf_rsi_1w = ft.TextField(value="50", width=85, keyboard_type=ft.KeyboardType.NUMBER)
+  cb_rsi_1m = ft.Checkbox(label="Monthly (1M) RSI >", value=True)
+  tf_rsi_1m = ft.TextField(value="55", width=85, keyboard_type=ft.KeyboardType.NUMBER)
+  cb_rsi_1h = ft.Checkbox(label="Hourly (1H) RSI >", value=False)
+  tf_rsi_1h = ft.TextField(value="50", width=85, keyboard_type=ft.KeyboardType.NUMBER)
+
+  # Trend Controls
   cb_ema = ft.Checkbox(label="EMA (C>F>S)", value=True)
   tf_ef = ft.TextField(label="Fast", value="20", width=75, keyboard_type=ft.KeyboardType.NUMBER)
   tf_es = ft.TextField(label="Slow", value="50", width=75, keyboard_type=ft.KeyboardType.NUMBER)
@@ -343,6 +445,7 @@ def main(page: ft.Page):
   cb_adx = ft.Checkbox(label="ADX >=", value=False)
   tf_adx = ft.TextField(value="20", width=75, keyboard_type=ft.KeyboardType.NUMBER)
 
+  # Volume & Breakout Controls
   cb_vol = ft.Checkbox(label="1D Vol > SMA20 x", value=False)
   tf_vol = ft.TextField(value="1.2", width=75, keyboard_type=ft.KeyboardType.NUMBER)
 
@@ -350,11 +453,14 @@ def main(page: ft.Page):
   tf_brk_m = ft.TextField(label="Mult", value="1.05", width=75, keyboard_type=ft.KeyboardType.NUMBER)
   tf_brk_d = ft.TextField(label="Days", value="200", width=85, keyboard_type=ft.KeyboardType.NUMBER)
 
+  # Chart Timeframes & Auto S/R + Trendlines
   cb_1h = ft.Checkbox(label="1H", value=True)
   cb_1d = ft.Checkbox(label="1D (2Y)", value=True)
   cb_1w = ft.Checkbox(label="1W (5Y)", value=True)
   cb_1m = ft.Checkbox(label="1M", value=True)
-  tf_1h_bars = ft.TextField(label="1H Bars", value="250", width=95, keyboard_type=ft.KeyboardType.NUMBER)
+  cb_sr = ft.Checkbox(label="Support & Resistance", value=True)
+  cb_trend = ft.Checkbox(label="Auto Trendlines", value=True)
+  tf_1h_bars = ft.TextField(label="1H Bars", value="250", width=105, keyboard_type=ft.KeyboardType.NUMBER)
 
   status_txt = ft.Text("", size=13, weight=ft.FontWeight.W_500)
   pbar = ft.ProgressBar(value=0, visible=False)
@@ -370,9 +476,10 @@ def main(page: ft.Page):
 
     def worker():
       try:
+        start_num = max(1, int(tf_start.value or 1))
+        limit = max(0, int(tf_limit.value or 50))
         p = {
             "watchlist": dd_watch.value,
-            "limit": int(tf_limit.value or 50),
             "rsi_len": 14,
             "use_rsi_1d": cb_rsi_1d.value,
             "rsi_1d_min": float(tf_rsi_1d.value or 55),
@@ -400,16 +507,24 @@ def main(page: ft.Page):
             "plot_1d": cb_1d.value,
             "plot_1w": cb_1w.value,
             "plot_1m": cb_1m.value,
+            "draw_sr": cb_sr.value,
+            "draw_trend": cb_trend.value,
             "1h_bars": int(tf_1h_bars.value or 250),
         }
 
-        tickers = get_nse_tickers(p["watchlist"])
-        if p["limit"] > 0:
-          tickers = tickers[: p["limit"]]
+        all_tickers = get_nse_tickers(p["watchlist"])
+        total_n = len(all_tickers)
+        start_idx = start_num - 1
+        if start_idx >= total_n:
+          status_txt.value = f"Start #{start_num} is past the end of {p['watchlist']} ({total_n} stocks). Tap Reset #1."
+          return
+
+        tickers = all_tickers[start_idx : start_idx + limit] if limit > 0 else all_tickers[start_idx:]
+        end_num = start_idx + len(tickers)
 
         matches = []
         for i, t in enumerate(tickers, 1):
-          status_txt.value = f"Scanning {i}/{len(tickers)}: {t.replace('.NS', '')}"
+          status_txt.value = f"Scanning #{start_num + i - 1} ({i}/{len(tickers)} of {start_num}–{end_num}/{total_n}): {t.replace('.NS', '')}"
           pbar.value = i / len(tickers)
           page.update()
           ok, m = screen_stock(t, p)
@@ -419,10 +534,10 @@ def main(page: ft.Page):
             time.sleep(0.2)
 
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        save_dir = get_writable_save_dir(f"TrendingCharts_{p['watchlist']}_{stamp}")
+        save_dir = get_writable_save_dir(f"TrendingCharts_{p['watchlist']}_{start_num}-{end_num}_{stamp}")
 
         if not matches:
-          status_txt.value = "No stocks matched your selected filters."
+          status_txt.value = f"No matches in #{start_num}–{end_num} of {total_n}. Tap 'Next Batch →' to scan further."
         else:
           for i, (t, m) in enumerate(matches, 1):
             sym = t.replace(".NS", "")
@@ -440,7 +555,7 @@ def main(page: ft.Page):
               )
               page.update()
           loc = save_dir if save_dir else "In-app view only"
-          status_txt.value = f"Done! {len(matches)} charts ready.\nSaved: {loc}"
+          status_txt.value = f"Done (#{start_num}–{end_num}/{total_n})! {len(matches)} charts ready.\nTap 'Next Batch →' for next set.\nSaved: {loc}"
       except Exception as ex:
         status_txt.value = f"Error: {ex}"
       finally:
@@ -459,33 +574,42 @@ def main(page: ft.Page):
   )
 
   page.add(
+      ft.Container(height=18),
       ft.Text("NSE Trending Screener", size=22, weight=ft.FontWeight.BOLD),
-      ft.Row([dd_watch, tf_limit]),
+      ft.Row([dd_watch]),
+      ft.Row([tf_start, tf_limit], wrap=True),
+      ft.Row([btn_next, btn_reset], wrap=True),
       ft.ExpansionTile(
           title=ft.Text("Multi-Timeframe RSI"),
           controls=[
-              ft.Row([cb_rsi_1d, tf_rsi_1d, cb_rsi_1w, tf_rsi_1w]),
-              ft.Row([cb_rsi_1m, tf_rsi_1m, cb_rsi_1h, tf_rsi_1h]),
+              ft.Row([cb_rsi_1d, tf_rsi_1d], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+              ft.Row([cb_rsi_1w, tf_rsi_1w], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+              ft.Row([cb_rsi_1m, tf_rsi_1m], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+              ft.Row([cb_rsi_1h, tf_rsi_1h], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
           ],
       ),
       ft.ExpansionTile(
           title=ft.Text("Trend (EMA / SMA / MACD / ADX)"),
           controls=[
-              ft.Row([cb_ema, tf_ef, tf_es]),
-              ft.Row([cb_sma, tf_sf, tf_ss]),
-              ft.Row([cb_macd, cb_adx, tf_adx]),
+              ft.Row([cb_ema, tf_ef, tf_es], wrap=True),
+              ft.Row([cb_sma, tf_sf, tf_ss], wrap=True),
+              ft.Row([cb_macd, cb_adx, tf_adx], wrap=True),
           ],
       ),
       ft.ExpansionTile(
           title=ft.Text("Volume & Breakout Multiplier"),
           controls=[
-              ft.Row([cb_vol, tf_vol]),
-              ft.Row([cb_brk, tf_brk_m, tf_brk_d]),
+              ft.Row([cb_vol, tf_vol], wrap=True),
+              ft.Row([cb_brk, tf_brk_m, tf_brk_d], wrap=True),
           ],
       ),
       ft.ExpansionTile(
-          title=ft.Text("Vertical Charts (1H → 1D → 1W → 1M)"),
-          controls=[ft.Row([cb_1h, cb_1d, cb_1w, cb_1m]), tf_1h_bars],
+          title=ft.Text("Vertical Charts, S/R & Trendlines"),
+          controls=[
+              ft.Row([cb_1h, cb_1d, cb_1w, cb_1m], wrap=True),
+              ft.Row([cb_sr, cb_trend], wrap=True),
+              tf_1h_bars,
+          ],
       ),
       btn_scan,
       pbar,
