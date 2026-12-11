@@ -5,6 +5,12 @@ import os
 import threading
 import time
 import flet as ft
+
+os.environ.setdefault(
+    "MPLCONFIGDIR",
+    os.path.join(os.getenv("FLET_APP_STORAGE_DATA", "."), "matplotlib"),
+)
+
 import matplotlib
 matplotlib.use("Agg")
 from matplotlib.lines import Line2D
