@@ -598,7 +598,7 @@ def main(page: ft.Page):
       on_horizontal_drag_end=on_swipe,
       content=ft.Container(
           padding=8,
-          border=ft.border.all(1, "#cbd5e1"),
+          border=ft.Border.all(1, "#cbd5e1"),
           border_radius=10,
           content=ft.Column([gallery_header, gallery_sub, gallery_img], spacing=6),
       ),
