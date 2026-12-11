@@ -12,3 +12,6 @@ dependencies = [
 [tool.flet]
 org = "com.custom"
 product = "NSE Trending Screener"
+
+[tool.flet.android]
+extract_packages = ["matplotlib"]
