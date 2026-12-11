@@ -423,7 +423,7 @@ def main(page: ft.Page):
 
     threading.Thread(target=worker, daemon=True).start()
 
-  btn_scan = ft.ElevatedButton(
+  btn_scan = ft.Button(
       "Scan & Save Charts to Folder",
       icon=ft.Icons.SEARCH,
       on_click=run_scan,
@@ -467,4 +467,4 @@ def main(page: ft.Page):
   )
 
 
-ft.app(target=main)
+ft.run(main)
