@@ -1,4 +1,3 @@
-import base64
 from datetime import datetime
 import io
 import os
@@ -14,7 +13,6 @@ os.environ.setdefault(
 import matplotlib
 matplotlib.use("Agg")
 from matplotlib.lines import Line2D
-from matplotlib.patches import Rectangle
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -111,6 +109,24 @@ def safe_last(s):
   return float(v) if pd.notna(v) else np.nan
 
 
+def get_writable_save_dir(folder_name):
+  candidates = [
+      os.path.join("/storage/emulated/0/Download", folder_name),
+      os.path.join(os.getenv("FLET_APP_STORAGE_DATA", "."), folder_name),
+  ]
+  for path in candidates:
+    try:
+      os.makedirs(path, exist_ok=True)
+      test_file = os.path.join(path, ".write_test")
+      with open(test_file, "w") as f:
+        f.write("ok")
+      os.remove(test_file)
+      return path
+    except Exception:
+      continue
+  return None
+
+
 def screen_stock(ticker, p):
   df_1d = fetch_ohlcv(ticker, "3y" if p["use_brk_high"] else "2y", "1d")
   if df_1d.empty or len(df_1d) < 30:
@@ -189,7 +205,7 @@ def screen_stock(ticker, p):
 
 
 # ==========================================
-# VERTICAL CANDLESTICK CHART RENDERER
+# FAST VECTORIZED VERTICAL CHART RENDERER
 # ==========================================
 def draw_candles(ax, df, title, p):
   if df.empty or len(df) < 10:
@@ -198,13 +214,13 @@ def draw_candles(ax, df, title, p):
 
   x = np.arange(len(df))
   o, h, l, c = df["Open"].values, df["High"].values, df["Low"].values, df["Close"].values
-  colors = np.where(c >= o, "#26a69a", "#ef5350")
+  up = c >= o
+  colors = np.where(up, "#26a69a", "#ef5350")
+  bottoms = np.minimum(o, c)
+  heights = np.maximum(np.abs(c - o), (h - l) * 0.02)
 
   ax.vlines(x, l, h, color=colors, linewidth=0.8)
-  for i in range(len(df)):
-    body_low = min(o[i], c[i])
-    body_h = max(abs(c[i] - o[i]), (h[i] - l[i]) * 0.02)
-    ax.add_patch(Rectangle((i - 0.32, body_low), 0.64, body_h, facecolor=colors[i], edgecolor=colors[i], linewidth=0.4))
+  ax.bar(x, heights, bottom=bottoms, width=0.64, color=colors, edgecolor=colors, linewidth=0.4)
 
   handles, tags = [], []
   close_s = df["Close"]
@@ -262,7 +278,7 @@ def generate_vertical_chart(ticker, metrics, p, save_dir):
     return None, None
 
   sym = ticker.replace(".NS", "")
-  fig, axes = plt.subplots(len(frames), 1, figsize=(11, 4.2 * len(frames)))
+  fig, axes = plt.subplots(len(frames), 1, figsize=(10, 3.8 * len(frames)))
   if len(frames) == 1:
     axes = [axes]
 
@@ -272,17 +288,25 @@ def generate_vertical_chart(ticker, metrics, p, save_dir):
     draw_candles(ax, data, title, p)
 
   plt.tight_layout()
-  os.makedirs(save_dir, exist_ok=True)
-  out_path = os.path.join(save_dir, f"{sym}_vertical.png")
   buf = io.BytesIO()
-  plt.savefig(buf, format="png", dpi=160, bbox_inches="tight")
-  plt.savefig(out_path, format="png", dpi=160, bbox_inches="tight")
+  plt.savefig(buf, format="png", dpi=130, bbox_inches="tight")
   plt.close(fig)
-  return out_path, base64.b64encode(buf.getvalue()).decode("utf-8")
+  img_bytes = buf.getvalue()
+
+  out_path = None
+  if save_dir:
+    try:
+      out_path = os.path.join(save_dir, f"{sym}_vertical.png")
+      with open(out_path, "wb") as f:
+        f.write(img_bytes)
+    except Exception:
+      out_path = None
+
+  return out_path, img_bytes
 
 
 # ==========================================
-# NATIVE ANDROID FLET UI
+# NATIVE ANDROID FLET 1.0 UI
 # ==========================================
 def main(page: ft.Page):
   page.title = "NSE Trending Screener"
@@ -290,7 +314,6 @@ def main(page: ft.Page):
   page.scroll = ft.ScrollMode.AUTO
   page.padding = 14
 
-  # Controls
   dd_watch = ft.Dropdown(
       label="Watchlist",
       value="NIFTY500",
@@ -346,80 +369,84 @@ def main(page: ft.Page):
     page.update()
 
     def worker():
-      p = {
-          "watchlist": dd_watch.value,
-          "limit": int(tf_limit.value or 50),
-          "rsi_len": 14,
-          "use_rsi_1d": cb_rsi_1d.value,
-          "rsi_1d_min": float(tf_rsi_1d.value or 55),
-          "use_rsi_1w": cb_rsi_1w.value,
-          "rsi_1w_min": float(tf_rsi_1w.value or 50),
-          "use_rsi_1m": cb_rsi_1m.value,
-          "rsi_1m_min": float(tf_rsi_1m.value or 55),
-          "use_rsi_1h": cb_rsi_1h.value,
-          "rsi_1h_min": float(tf_rsi_1h.value or 50),
-          "use_ema": cb_ema.value,
-          "ema_fast": int(tf_ef.value or 20),
-          "ema_slow": int(tf_es.value or 50),
-          "use_sma": cb_sma.value,
-          "sma_fast": int(tf_sf.value or 20),
-          "sma_slow": int(tf_ss.value or 50),
-          "use_macd": cb_macd.value,
-          "use_adx": cb_adx.value,
-          "adx_min": float(tf_adx.value or 20),
-          "use_vol_1d": cb_vol.value,
-          "vol_mult": float(tf_vol.value or 1.2),
-          "use_brk_high": cb_brk.value,
-          "brk_mult": float(tf_brk_m.value or 1.05),
-          "brk_days": int(tf_brk_d.value or 200),
-          "plot_1h": cb_1h.value,
-          "plot_1d": cb_1d.value,
-          "plot_1w": cb_1w.value,
-          "plot_1m": cb_1m.value,
-          "1h_bars": int(tf_1h_bars.value or 250),
-      }
+      try:
+        p = {
+            "watchlist": dd_watch.value,
+            "limit": int(tf_limit.value or 50),
+            "rsi_len": 14,
+            "use_rsi_1d": cb_rsi_1d.value,
+            "rsi_1d_min": float(tf_rsi_1d.value or 55),
+            "use_rsi_1w": cb_rsi_1w.value,
+            "rsi_1w_min": float(tf_rsi_1w.value or 50),
+            "use_rsi_1m": cb_rsi_1m.value,
+            "rsi_1m_min": float(tf_rsi_1m.value or 55),
+            "use_rsi_1h": cb_rsi_1h.value,
+            "rsi_1h_min": float(tf_rsi_1h.value or 50),
+            "use_ema": cb_ema.value,
+            "ema_fast": int(tf_ef.value or 20),
+            "ema_slow": int(tf_es.value or 50),
+            "use_sma": cb_sma.value,
+            "sma_fast": int(tf_sf.value or 20),
+            "sma_slow": int(tf_ss.value or 50),
+            "use_macd": cb_macd.value,
+            "use_adx": cb_adx.value,
+            "adx_min": float(tf_adx.value or 20),
+            "use_vol_1d": cb_vol.value,
+            "vol_mult": float(tf_vol.value or 1.2),
+            "use_brk_high": cb_brk.value,
+            "brk_mult": float(tf_brk_m.value or 1.05),
+            "brk_days": int(tf_brk_d.value or 200),
+            "plot_1h": cb_1h.value,
+            "plot_1d": cb_1d.value,
+            "plot_1w": cb_1w.value,
+            "plot_1m": cb_1m.value,
+            "1h_bars": int(tf_1h_bars.value or 250),
+        }
 
-      tickers = get_nse_tickers(p["watchlist"])
-      if p["limit"] > 0:
-        tickers = tickers[: p["limit"]]
+        tickers = get_nse_tickers(p["watchlist"])
+        if p["limit"] > 0:
+          tickers = tickers[: p["limit"]]
 
-      matches = []
-      for i, t in enumerate(tickers, 1):
-        status_txt.value = f"Scanning {i}/{len(tickers)}: {t.replace('.NS', '')}"
-        pbar.value = i / len(tickers)
-        page.update()
-        ok, m = screen_stock(t, p)
-        if ok:
-          matches.append((t, m))
-        if i % 25 == 0:
-          time.sleep(0.2)
-
-      stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-      base_dl = "/storage/emulated/0/Download" if os.path.exists("/storage/emulated/0/Download") else "."
-      save_dir = os.path.join(base_dl, f"TrendingCharts_{p['watchlist']}_{stamp}")
-
-      if not matches:
-        status_txt.value = "No stocks matched your selected filters."
-      else:
-        for i, (t, m) in enumerate(matches, 1):
-          sym = t.replace(".NS", "")
-          status_txt.value = f"Plotting {i}/{len(matches)}: {sym}..."
+        matches = []
+        for i, t in enumerate(tickers, 1):
+          status_txt.value = f"Scanning {i}/{len(tickers)}: {t.replace('.NS', '')}"
+          pbar.value = i / len(tickers)
           page.update()
-          path, b64 = generate_vertical_chart(t, m, p, save_dir)
-          if b64:
-            results_col.controls.append(
-                ft.ExpansionTile(
-                    title=ft.Text(f"{sym} — ₹{m['Close']}", weight=ft.FontWeight.BOLD),
-                    subtitle=ft.Text(" | ".join(f"{k}:{v}" for k, v in m.items() if k != "Close"), size=11),
-                    controls=[ft.Image(src_base64=b64, fit=ft.ImageFit.CONTAIN)],
-                )
-            )
-            page.update()
-        status_txt.value = f"Done! {len(matches)} charts saved in:\n{save_dir}"
+          ok, m = screen_stock(t, p)
+          if ok:
+            matches.append((t, m))
+          if i % 25 == 0:
+            time.sleep(0.2)
 
-      pbar.visible = False
-      btn_scan.disabled = False
-      page.update()
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        save_dir = get_writable_save_dir(f"TrendingCharts_{p['watchlist']}_{stamp}")
+
+        if not matches:
+          status_txt.value = "No stocks matched your selected filters."
+        else:
+          for i, (t, m) in enumerate(matches, 1):
+            sym = t.replace(".NS", "")
+            status_txt.value = f"Plotting {i}/{len(matches)}: {sym}..."
+            pbar.value = i / len(matches)
+            page.update()
+            path, img_bytes = generate_vertical_chart(t, m, p, save_dir)
+            if img_bytes:
+              results_col.controls.append(
+                  ft.ExpansionTile(
+                      title=ft.Text(f"{sym} — ₹{m['Close']}", weight=ft.FontWeight.BOLD),
+                      subtitle=ft.Text(" | ".join(f"{k}:{v}" for k, v in m.items() if k != "Close"), size=11),
+                      controls=[ft.Image(src=img_bytes, fit=ft.BoxFit.CONTAIN)],
+                  )
+              )
+              page.update()
+          loc = save_dir if save_dir else "In-app view only"
+          status_txt.value = f"Done! {len(matches)} charts ready.\nSaved: {loc}"
+      except Exception as ex:
+        status_txt.value = f"Error: {ex}"
+      finally:
+        pbar.visible = False
+        btn_scan.disabled = False
+        page.update()
 
     threading.Thread(target=worker, daemon=True).start()
 
