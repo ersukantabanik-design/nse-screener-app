@@ -1,27 +1,26 @@
 name: Build Android APK
 
 on:
-  workflow_dispatch:
   push:
     branches: [ main ]
+  workflow_dispatch:
 
 jobs:
-  build:
+  build-apk:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+
+      - name: Build APK
+        id: build
+        uses: flet-dev/flet-build-action@v1
         with:
-          python-version: "3.11"
-      - uses: subosito/flutter-action@v2
-        with:
-          channel: "stable"
-      - name: Install Flet
-        run: pip install "flet[all]"
-      - name: Build Android APK
-        run: flet build apk
+          target: apk
+          build-number: ${{ github.run_number }}
+
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: NSE-Trending-Screener-APK
-          path: build/apk/*.apk
+          path: ${{ steps.build.outputs.artifact-path }}
+          archive: false
