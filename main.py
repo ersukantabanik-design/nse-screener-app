@@ -1,15 +1,17 @@
 import os
+import io
 import gc
 import time
 import datetime
 import threading
+import urllib.request
 import pandas as pd
 import yfinance as yf
 import flet as ft
 from PIL import Image, ImageDraw, ImageFont
 
 # ==========================================
-# 1. STORAGE & WATCHLIST CONFIGURATION
+# 1. STORAGE, INDICES & WATCHLIST LOADER
 # ==========================================
 def get_output_dir():
     """Uses Android Downloads folder if writable, else falls back to app storage."""
@@ -27,8 +29,10 @@ def get_output_dir():
         return fallback
 
 OUTPUT_DIR = get_output_dir()
+CACHE_DIR = os.path.join(OUTPUT_DIR, "index_cache")
+os.makedirs(CACHE_DIR, exist_ok=True)
 
-NIFTY_50 = [
+NIFTY_50_FALLBACK = [
     "ADANIENT.NS", "ADANIPORTS.NS", "APOLLOHOSP.NS", "ASIANPAINT.NS", "AXISBANK.NS",
     "BAJAJ-AUTO.NS", "BAJFINANCE.NS", "BAJAJFINSV.NS", "BEL.NS", "BHARTIARTL.NS",
     "BPCL.NS", "BRITANNIA.NS", "CIPLA.NS", "COALINDIA.NS", "DRREDDY.NS",
@@ -41,6 +45,15 @@ NIFTY_50 = [
     "TECHM.NS", "TITAN.NS", "TRENT.NS", "ULTRACEMCO.NS", "WIPRO.NS"
 ]
 
+INDEX_URLS = {
+    "NIFTY 50": "https://archives.nseindia.com/content/indices/ind_nifty50list.csv",
+    "NIFTY Midcap 150": "https://archives.nseindia.com/content/indices/ind_niftymidcap150list.csv",
+    "NIFTY Smallcap 250": "https://archives.nseindia.com/content/indices/ind_niftysmallcap250list.csv",
+    "NIFTY 500": "https://archives.nseindia.com/content/indices/ind_nifty500list.csv",
+    "NIFTY 750 / Total Market": "https://archives.nseindia.com/content/indices/ind_niftytotalmarket_list.csv",
+    "ALL NSE Stocks": "https://archives.nseindia.com/content/equities/EQUITY_L.csv",
+}
+
 LOOKBACK_DAYS = {
     "1M (21D)": 21,
     "3M (63D)": 63,
@@ -48,6 +61,74 @@ LOOKBACK_DAYS = {
     "9M (189D)": 189,
     "1Y / 52W (252D)": 252,
 }
+
+
+def fetch_watchlist(index_name):
+    """Fetches official NSE index CSV with 7-day local cache; falls back to NIFTY 50 if offline."""
+    url = INDEX_URLS.get(index_name)
+    if not url:
+        return NIFTY_50_FALLBACK
+
+    safe_file = index_name.replace(" ", "_").replace("/", "_") + ".csv"
+    cache_path = os.path.join(CACHE_DIR, safe_file)
+
+    # Use cached file if less than 7 days old
+    use_cache = (
+        os.path.exists(cache_path)
+        and (time.time() - os.path.getmtime(cache_path)) < 7 * 86400
+    )
+
+    csv_text = None
+    if use_cache:
+        try:
+            with open(cache_path, "r", encoding="utf-8") as f:
+                csv_text = f.read()
+        except Exception:
+            csv_text = None
+
+    if not csv_text:
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36",
+                    "Accept": "text/csv,text/plain,*/*",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                csv_text = resp.read().decode("utf-8", errors="ignore")
+            with open(cache_path, "w", encoding="utf-8") as f:
+                f.write(csv_text)
+        except Exception as e:
+            print(f"Index download failed for {index_name}: {e}")
+            if os.path.exists(cache_path):
+                with open(cache_path, "r", encoding="utf-8") as f:
+                    csv_text = f.read()
+            else:
+                return NIFTY_50_FALLBACK
+
+    try:
+        df = pd.read_csv(io.StringIO(csv_text))
+        df.columns = [c.strip() for c in df.columns]
+
+        # Filter to EQ series only for ALL NSE Stocks
+        if "SERIES" in df.columns:
+            df = df[df["SERIES"].astype(str).str.strip().str.upper() == "EQ"]
+
+        sym_col = "Symbol" if "Symbol" in df.columns else ("SYMBOL" if "SYMBOL" in df.columns else None)
+        if not sym_col:
+            return NIFTY_50_FALLBACK
+
+        symbols = [
+            f"{str(s).strip().upper()}.NS"
+            for s in df[sym_col].dropna().unique()
+            if str(s).strip() and not str(s).strip().startswith("DUMMY")
+        ]
+        return symbols if symbols else NIFTY_50_FALLBACK
+    except Exception as e:
+        print(f"CSV parse failed for {index_name}: {e}")
+        return NIFTY_50_FALLBACK
+
 
 # ==========================================
 # 2. DATA & INDICATOR ENGINE
@@ -133,7 +214,6 @@ def evaluate_pro_price_rules(df_1d, price_rules):
     close = df_1d["Close"].iloc[-1]
     active_count = 0
 
-    # 1. Within X% BELOW Period High
     r = price_rules["near_high"]
     if r["enabled"]:
         active_count += 1
@@ -143,7 +223,6 @@ def evaluate_pro_price_rules(df_1d, price_rules):
         if not (0 <= dist <= r["pct"]):
             return False, active_count
 
-    # 2. Breakout X% ABOVE Prior Period High
     r = price_rules["above_high"]
     if r["enabled"]:
         active_count += 1
@@ -153,7 +232,6 @@ def evaluate_pro_price_rules(df_1d, price_rules):
         if not (0 < pct_above <= r["pct"]):
             return False, active_count
 
-    # 3. Within X% ABOVE Period Low
     r = price_rules["near_low"]
     if r["enabled"]:
         active_count += 1
@@ -163,7 +241,6 @@ def evaluate_pro_price_rules(df_1d, price_rules):
         if not (0 <= dist <= r["pct"]):
             return False, active_count
 
-    # 4. Near Support (EMA 22/50/200 or Swing Low)
     r = price_rules["near_support"]
     if r["enabled"]:
         active_count += 1
@@ -178,7 +255,6 @@ def evaluate_pro_price_rules(df_1d, price_rules):
         if not any(abs(close - lvl) / lvl <= tol for lvl in levels if pd.notna(lvl) and lvl > 0):
             return False, active_count
 
-    # 5. Near Resistance (Swing High)
     r = price_rules["near_resistance"]
     if r["enabled"]:
         active_count += 1
@@ -201,7 +277,6 @@ def evaluate_stock(df_1h, df_1d, df_1w, df_1m, preset_cfg, match_mode, pro_cfg, 
     avg_vol = df_1d["Volume"].tail(20).mean()
     high_52w = df_1d["High"].tail(252).max()
 
-    # ---------- PRO CUSTOM MODE ----------
     if is_pro_mode:
         active_checks = 0
 
@@ -261,7 +336,6 @@ def evaluate_stock(df_1h, df_1d, df_1w, df_1m, preset_cfg, match_mode, pro_cfg, 
 
         return (active_checks > 0), "Pro Custom Match"
 
-    # ---------- BEGINNER PRESETS MODE ----------
     enabled_presets = [name for name, p in preset_cfg.items() if p["enabled"]]
     if not enabled_presets:
         return False, ""
@@ -636,23 +710,69 @@ def main(page: ft.Page):
             ], spacing=4),
         )
 
-    # --- Controls ---
-    custom_tickers_input = ft.TextField(
-        label="Custom Tickers (optional, comma-separated, e.g. ZOMATO.NS, HAL.NS)",
-        hint_text="Leave blank to scan NIFTY 50",
+    # --- Watchlist & Pagination Controls ---
+    watchlist_dropdown = ft.Dropdown(
+        label="Watchlist / Index",
+        value="NIFTY 500",
+        options=[ft.dropdown.Option(k) for k in INDEX_URLS.keys()],
+        width=210,
         text_size=12,
-        height=44,
     )
 
     dpi_dropdown = ft.Dropdown(
-        label="Chart Quality",
+        label="Chart DPI",
         value="100",
         options=[
-            ft.dropdown.Option("100", "Fast (100 DPI)"),
-            ft.dropdown.Option("150", "HD (150 DPI)"),
+            ft.dropdown.Option("100", "Fast (100)"),
+            ft.dropdown.Option("150", "HD (150)"),
         ],
-        width=160,
+        width=125,
         text_size=12,
+    )
+
+    start_idx_input = ft.TextField(
+        label="Start #",
+        value="1",
+        width=85,
+        height=42,
+        text_size=12,
+        content_padding=6,
+        keyboard_type=ft.KeyboardType.NUMBER,
+    )
+
+    batch_size_input = ft.TextField(
+        label="Batch Size",
+        value="50",
+        width=95,
+        height=42,
+        text_size=12,
+        content_padding=6,
+        keyboard_type=ft.KeyboardType.NUMBER,
+    )
+
+    def advance_batch(e):
+        try:
+            s = int(start_idx_input.value)
+            b = int(batch_size_input.value)
+            start_idx_input.value = str(s + b)
+            page.update()
+            start_scan(None)
+        except ValueError:
+            pass
+
+    next_batch_btn = ft.Button(
+        "NEXT BATCH",
+        on_click=advance_batch,
+        bgcolor="#475569",
+        color="white",
+        height=42,
+    )
+
+    custom_tickers_input = ft.TextField(
+        label="Custom Tickers (optional, overrides index, e.g. ZOMATO.NS, HAL.NS)",
+        hint_text="Leave blank to scan selected index",
+        text_size=12,
+        height=44,
     )
 
     match_mode_radio = ft.RadioGroup(
@@ -716,7 +836,7 @@ def main(page: ft.Page):
     progress_bar = ft.ProgressBar(width=360, color="#06B6D4", visible=False)
     status_label = ft.Text("Ready to scan.", color="#94A3B8", size=12)
     counter_label = ft.Text("Stock 0 of 0 • 0 Shortlisted", color="#E2E8F0", weight=ft.FontWeight.BOLD)
-    chart_image = ft.Image(height=460, visible=False)
+    chart_image = ft.Image(src="", height=460, visible=False)
     empty_msg = ft.Text("Run a scan to generate swipeable 4-timeframe charts.", color="#64748B")
 
     def update_export_btn():
@@ -738,7 +858,7 @@ def main(page: ft.Page):
             chart_image.visible = False
             empty_msg.value = (
                 "All screened charts reviewed! Tap Export below."
-                if all_screened_charts else "No stocks matched your filters."
+                if all_screened_charts else "No stocks matched your filters in this batch."
             )
             empty_msg.visible = True
             action_row.visible = False
@@ -789,7 +909,6 @@ def main(page: ft.Page):
             notify("No charts shortlisted! Swipe right to select stocks first.")
             return
 
-        # STRICTLY compiles ONLY shortlisted_charts
         imgs = []
         for path in shortlisted_charts:
             if os.path.exists(path):
@@ -809,29 +928,53 @@ def main(page: ft.Page):
         current_index[0] = 0
         update_export_btn()
 
-        raw_custom = custom_tickers_input.value.strip()
-        if raw_custom:
-            watchlist = [
-                (t.strip().upper() if t.strip().upper().endswith(".NS") else f"{t.strip().upper()}.NS")
-                for t in raw_custom.split(",") if t.strip()
-            ]
-        else:
-            watchlist = NIFTY_50
-
-        is_pro = is_pro_mode[0]
-        dpi_val = int(dpi_dropdown.value)
-
         progress_bar.visible = True
         scan_btn.disabled = True
         stop_btn.visible = True
         page.update()
+
+        raw_custom = custom_tickers_input.value.strip()
+        if raw_custom:
+            full_list = [
+                (t.strip().upper() if t.strip().upper().endswith(".NS") else f"{t.strip().upper()}.NS")
+                for t in raw_custom.split(",") if t.strip()
+            ]
+            watchlist = full_list
+            total_universe = len(full_list)
+        else:
+            idx_name = watchlist_dropdown.value
+            status_label.value = f"Loading {idx_name} constituents..."
+            page.update()
+            full_list = fetch_watchlist(idx_name)
+            total_universe = len(full_list)
+
+            try:
+                start_i = max(int(start_idx_input.value) - 1, 0)
+            except ValueError:
+                start_i = 0
+            try:
+                batch_sz = max(int(batch_size_input.value), 1)
+            except ValueError:
+                batch_sz = 50
+
+            watchlist = full_list[start_i:start_i + batch_sz]
+            if not watchlist:
+                status_label.value = f"Start #{start_i + 1} exceeds {idx_name} size ({total_universe}). Reset Start # to 1."
+                progress_bar.visible = False
+                scan_btn.disabled = False
+                stop_btn.visible = False
+                page.update()
+                return
+
+        is_pro = is_pro_mode[0]
+        dpi_val = int(dpi_dropdown.value)
 
         for i, sym in enumerate(watchlist):
             if stop_flag[0]:
                 status_label.value = "Scan stopped by user."
                 break
 
-            status_label.value = f"Scanning {sym} ({i + 1}/{len(watchlist)})..."
+            status_label.value = f"Scanning {sym} ({i + 1}/{len(watchlist)} of {total_universe})..."
             page.update()
 
             try:
@@ -840,7 +983,6 @@ def main(page: ft.Page):
                     continue
 
                 if not is_pro:
-                    # 4x Speed Boost: Evaluate Daily first before fetching 1H/1W/1M
                     matched, tag = evaluate_stock(
                         None, df_1d, None, None,
                         preset_cfg=preset_config,
@@ -879,7 +1021,7 @@ def main(page: ft.Page):
         progress_bar.visible = False
         scan_btn.disabled = False
         stop_btn.visible = False
-        status_label.value = f"Done! {len(all_screened_charts)} stocks matched."
+        status_label.value = f"Done! {len(all_screened_charts)} stocks matched in this batch."
         show_current_chart()
 
     def start_scan(e):
@@ -888,7 +1030,7 @@ def main(page: ft.Page):
     def stop_scan(e):
         stop_flag[0] = True
 
-    scan_btn = ft.Button("RUN SCAN", on_click=start_scan, bgcolor="#0284C7", color="white", height=44)
+    scan_btn = ft.Button("RUN SCAN", on_click=start_scan, bgcolor="#0284C7", color="white", height=44, expand=True)
     stop_btn = ft.Button("STOP", on_click=stop_scan, bgcolor="#DC2626", color="white", height=44, visible=False)
 
     action_row = ft.Row(
@@ -922,7 +1064,9 @@ def main(page: ft.Page):
             ft.Text("NSE Trending Screener", size=20, weight=ft.FontWeight.BOLD),
         ], alignment=ft.MainAxisAlignment.CENTER),
         mode_row,
-        ft.Row([dpi_dropdown, scan_btn, stop_btn], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+        ft.Row([watchlist_dropdown, dpi_dropdown], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+        ft.Row([start_idx_input, batch_size_input, next_batch_btn], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+        ft.Row([scan_btn, stop_btn], spacing=8),
         custom_tickers_input,
         presets_panel,
         pro_panel,
