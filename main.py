@@ -1,807 +1,873 @@
-from datetime import datetime
-import io
 import os
-import threading
+import gc
 import time
+import datetime
+import threading
+import pandas as pd
+import yfinance as yf
 import flet as ft
-from PIL import Image
-
-os.environ.setdefault(
-    "MPLCONFIGDIR",
-    os.path.join(os.getenv("FLET_APP_STORAGE_DATA", "."), "matplotlib"),
-)
-
 import matplotlib
 matplotlib.use("Agg")
-from matplotlib.lines import Line2D
 import matplotlib.pyplot as plt
-import numpy as np
-import pandas as pd
-import requests
-
+from PIL import Image
 
 # ==========================================
-# DATA & TECHNICAL INDICATOR ENGINE
+# 1. STORAGE & WATCHLIST CONFIGURATION
 # ==========================================
-HEADERS = {"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36"}
-
-
-def get_nse_tickers(watchlist_type):
-  urls = {
-      "NIFTY500": "https://archives.nseindia.com/content/indices/ind_nifty500list.csv",
-      "NIFTY750": "https://archives.nseindia.com/content/indices/ind_niftytotalmarket_list.csv",
-      "ALL_NSE": "https://archives.nseindia.com/content/equities/EQUITY_L.csv",
-  }
-  try:
-    res = requests.get(urls[watchlist_type], headers=HEADERS, timeout=12)
-    df = pd.read_csv(io.StringIO(res.content.decode("utf-8")))
-    col = "Symbol" if "Symbol" in df.columns else "SYMBOL"
-    return [f"{s.strip()}.NS" for s in df[col].dropna().unique()]
-  except Exception:
-    return ["RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "INFY.NS", "ICICIBANK.NS"]
-
-
-def fetch_ohlcv(ticker, range_str="2y", interval="1d"):
-  url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
-  params = {"range": range_str, "interval": interval}
-  try:
-    r = requests.get(url, headers=HEADERS, params=params, timeout=10)
-    data = r.json()["chart"]["result"][0]
-    ts = data.get("timestamp", [])
-    q = data["indicators"]["quote"][0]
-    if not ts:
-      return pd.DataFrame()
-    df = pd.DataFrame({
-        "Open": q["open"],
-        "High": q["high"],
-        "Low": q["low"],
-        "Close": q["close"],
-        "Volume": q["volume"],
-    }, index=pd.to_datetime(ts, unit="s"))
-    return df.dropna()
-  except Exception:
-    return pd.DataFrame()
-
-
-def calc_sma(s, length):
-  return s.rolling(window=int(length)).mean()
-
-
-def calc_ema(s, length):
-  return s.ewm(span=int(length), adjust=False).mean()
-
-
-def calc_rsi(s, length=14):
-  length = int(length)
-  if len(s) < length + 2:
-    return pd.Series(dtype=float)
-  delta = s.diff()
-  gain = delta.clip(lower=0)
-  loss = -delta.clip(upper=0)
-  ag = gain.ewm(alpha=1 / length, min_periods=length, adjust=False).mean()
-  al = loss.ewm(alpha=1 / length, min_periods=length, adjust=False).mean()
-  rs = ag / al.replace(0, np.nan)
-  return 100 - (100 / (1 + rs))
-
-
-def calc_macd(s, fast=12, slow=26, signal=9):
-  ml = calc_ema(s, fast) - calc_ema(s, slow)
-  sl = calc_ema(ml, signal)
-  return ml, sl
-
-
-def calc_adx(df, length=14):
-  h, l, c = df["High"], df["Low"], df["Close"]
-  tr = pd.concat([h - l, (h - c.shift(1)).abs(), (l - c.shift(1)).abs()], axis=1).max(axis=1)
-  up, dn = h.diff(), -l.diff()
-  pdm = pd.Series(np.where((up > dn) & (up > 0), up, 0.0), index=df.index)
-  mdm = pd.Series(np.where((dn > up) & (dn > 0), dn, 0.0), index=df.index)
-  atr = tr.ewm(alpha=1 / length, min_periods=length, adjust=False).mean()
-  pdi = 100 * pdm.ewm(alpha=1 / length, min_periods=length, adjust=False).mean() / atr.replace(0, np.nan)
-  mdi = 100 * mdm.ewm(alpha=1 / length, min_periods=length, adjust=False).mean() / atr.replace(0, np.nan)
-  dx = ((pdi - mdi).abs() / (pdi + mdi).replace(0, np.nan)) * 100
-  return dx.ewm(alpha=1 / length, min_periods=length, adjust=False).mean()
-
-
-def safe_last(s):
-  if s is None or len(s) == 0:
-    return np.nan
-  v = s.iloc[-1]
-  return float(v) if pd.notna(v) else np.nan
-
-
-def get_writable_save_dir(folder_name):
-  candidates = [
-      os.path.join("/storage/emulated/0/Download", folder_name),
-      os.path.join(os.getenv("FLET_APP_STORAGE_DATA", "."), folder_name),
-  ]
-  for path in candidates:
+def get_output_dir():
+    """Uses Android Downloads folder if writable, else falls back to app storage."""
+    android_dl = "/storage/emulated/0/Download/NSE_Screener"
     try:
-      os.makedirs(path, exist_ok=True)
-      test_file = os.path.join(path, ".write_test")
-      with open(test_file, "w") as f:
-        f.write("ok")
-      os.remove(test_file)
-      return path
+        os.makedirs(android_dl, exist_ok=True)
+        test_file = os.path.join(android_dl, ".test")
+        with open(test_file, "w") as f:
+            f.write("ok")
+        os.remove(test_file)
+        return android_dl
     except Exception:
-      continue
-  return None
+        fallback = os.path.join(os.path.expanduser("~"), "nse_screener_output")
+        os.makedirs(fallback, exist_ok=True)
+        return fallback
+
+OUTPUT_DIR = get_output_dir()
+
+NIFTY_50 = [
+    "ADANIENT.NS", "ADANIPORTS.NS", "APOLLOHOSP.NS", "ASIANPAINT.NS", "AXISBANK.NS",
+    "BAJAJ-AUTO.NS", "BAJFINANCE.NS", "BAJAJFINSV.NS", "BEL.NS", "BHARTIARTL.NS",
+    "BPCL.NS", "BRITANNIA.NS", "CIPLA.NS", "COALINDIA.NS", "DRREDDY.NS",
+    "EICHERMOT.NS", "GRASIM.NS", "HCLTECH.NS", "HDFCBANK.NS", "HDFCLIFE.NS",
+    "HEROMOTOCO.NS", "HINDALCO.NS", "HINDUNILVR.NS", "ICICIBANK.NS", "INDUSINDBK.NS",
+    "INFY.NS", "ITC.NS", "JSWSTEEL.NS", "KOTAKBANK.NS", "LT.NS",
+    "M&M.NS", "MARUTI.NS", "NESTLEIND.NS", "NTPC.NS", "ONGC.NS",
+    "POWERGRID.NS", "RELIANCE.NS", "SBILIFE.NS", "SBIN.NS", "SHRIRAMFIN.NS",
+    "SUNPHARMA.NS", "TATACONSUM.NS", "TATAMOTORS.NS", "TATASTEEL.NS", "TCS.NS",
+    "TECHM.NS", "TITAN.NS", "TRENT.NS", "ULTRACEMCO.NS", "WIPRO.NS"
+]
+
+LOOKBACK_DAYS = {
+    "1M (21D)": 21,
+    "3M (63D)": 63,
+    "6M (126D)": 126,
+    "9M (189D)": 189,
+    "1Y / 52W (252D)": 252,
+}
+
+# ==========================================
+# 2. DATA & INDICATOR ENGINE
+# ==========================================
+def clean_yf_df(df):
+    """Flattens MultiIndex columns returned by newer yfinance versions."""
+    if df is None or df.empty:
+        return None
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    df = df.dropna(subset=["Open", "High", "Low", "Close", "Volume"])
+    return df if len(df) > 0 else None
+
+
+def compute_indicators(df):
+    df = clean_yf_df(df)
+    if df is None or len(df) < 25:
+        return None
+
+    df = df.copy()
+
+    # EMAs & SMAs
+    df["EMA22"] = df["Close"].ewm(span=22, adjust=False).mean()
+    df["EMA50"] = df["Close"].ewm(span=50, adjust=False).mean()
+    df["EMA200"] = df["Close"].ewm(span=200, adjust=False).mean()
+
+    df["SMA20"] = df["Close"].rolling(window=20).mean()
+    df["SMA50"] = df["Close"].rolling(window=50).mean()
+    df["SMA200"] = df["Close"].rolling(window=200).mean()
+
+    # RSI (14)
+    delta = df["Close"].diff()
+    gain = delta.where(delta > 0, 0.0).rolling(window=14).mean()
+    loss = (-delta.where(delta < 0, 0.0)).rolling(window=14).mean()
+    rs = gain / loss.replace(0, 1e-9)
+    df["RSI14"] = 100.0 - (100.0 / (1.0 + rs))
+
+    # Stochastic RSI (14, 3, 3)
+    rsi_min = df["RSI14"].rolling(window=14).min()
+    rsi_max = df["RSI14"].rolling(window=14).max()
+    denom = (rsi_max - rsi_min).replace(0, 1e-9)
+    df["StochRSI"] = 100.0 * ((df["RSI14"] - rsi_min) / denom)
+    df["StochRSI_K"] = df["StochRSI"].rolling(window=3).mean()
+    df["StochRSI_D"] = df["StochRSI_K"].rolling(window=3).mean()
+
+    # MACD (12, 26, 9)
+    ema12 = df["Close"].ewm(span=12, adjust=False).mean()
+    ema26 = df["Close"].ewm(span=26, adjust=False).mean()
+    df["MACD"] = ema12 - ema26
+    df["MACD_Signal"] = df["MACD"].ewm(span=9, adjust=False).mean()
+    df["MACD_Hist"] = df["MACD"] - df["MACD_Signal"]
+
+    # VWAP
+    tp = (df["High"] + df["Low"] + df["Close"]) / 3.0
+    cum_vol = df["Volume"].cumsum().replace(0, 1)
+    df["VWAP"] = (tp * df["Volume"]).cumsum() / cum_vol
+
+    # ADX (14)
+    high_diff = df["High"].diff()
+    low_diff = df["Low"].diff()
+    plus_dm = pd.Series(0.0, index=df.index)
+    minus_dm = pd.Series(0.0, index=df.index)
+    plus_dm[(high_diff > 0) & (high_diff > -low_diff)] = high_diff
+    minus_dm[(low_diff > 0) & (-low_diff > high_diff)] = low_diff
+    tr = pd.concat([
+        df["High"] - df["Low"],
+        (df["High"] - df["Close"].shift(1)).abs(),
+        (df["Low"] - df["Close"].shift(1)).abs(),
+    ], axis=1).max(axis=1)
+    atr = tr.rolling(window=14).mean().replace(0, 1e-9)
+    plus_di = 100.0 * (plus_dm.rolling(window=14).mean() / atr)
+    minus_di = 100.0 * (minus_dm.rolling(window=14).mean() / atr)
+    dx = 100.0 * ((plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, 1e-9))
+    df["ADX14"] = dx.rolling(window=14).mean()
+
+    return df
 
 
 # ==========================================
-# SUPPORT, RESISTANCE & TRENDLINE DETECTION
+# 3. SCREENING EVALUATOR (PRESETS & PRO)
 # ==========================================
-def find_pivots(highs, lows, window=5):
-  n = len(highs)
-  pivot_highs, pivot_lows = [], []
-  for i in range(window, n - window):
-    if highs[i] == np.max(highs[i - window : i + window + 1]):
-      pivot_highs.append((i, float(highs[i])))
-    if lows[i] == np.min(lows[i - window : i + window + 1]):
-      pivot_lows.append((i, float(lows[i])))
-  return pivot_highs, pivot_lows
+def evaluate_pro_price_rules(df_1d, price_rules):
+    close = df_1d["Close"].iloc[-1]
+    active_count = 0
+
+    # 1. Within X% BELOW Period High
+    r = price_rules["near_high"]
+    if r["enabled"]:
+        active_count += 1
+        days = LOOKBACK_DAYS[r["period"]]
+        p_high = df_1d["High"].tail(days).max()
+        dist = ((p_high - close) / p_high) * 100.0
+        if not (0 <= dist <= r["pct"]):
+            return False, active_count
+
+    # 2. Breakout X% ABOVE Prior Period High
+    r = price_rules["above_high"]
+    if r["enabled"]:
+        active_count += 1
+        days = LOOKBACK_DAYS[r["period"]]
+        prior_high = df_1d["High"].iloc[-(days + 1):-1].max()
+        pct_above = ((close - prior_high) / prior_high) * 100.0
+        if not (0 < pct_above <= r["pct"]):
+            return False, active_count
+
+    # 3. Within X% ABOVE Period Low
+    r = price_rules["near_low"]
+    if r["enabled"]:
+        active_count += 1
+        days = LOOKBACK_DAYS[r["period"]]
+        p_low = df_1d["Low"].tail(days).min()
+        dist = ((close - p_low) / p_low) * 100.0
+        if not (0 <= dist <= r["pct"]):
+            return False, active_count
+
+    # 4. Near Support (EMA 22/50/200 or Swing Low)
+    r = price_rules["near_support"]
+    if r["enabled"]:
+        active_count += 1
+        days = LOOKBACK_DAYS[r["period"]]
+        tol = r["pct"] / 100.0
+        levels = [
+            df_1d["Low"].tail(days).min(),
+            df_1d["EMA22"].iloc[-1],
+            df_1d["EMA50"].iloc[-1],
+            df_1d["EMA200"].iloc[-1],
+        ]
+        if not any(abs(close - lvl) / lvl <= tol for lvl in levels if pd.notna(lvl) and lvl > 0):
+            return False, active_count
+
+    # 5. Near Resistance (Swing High)
+    r = price_rules["near_resistance"]
+    if r["enabled"]:
+        active_count += 1
+        days = LOOKBACK_DAYS[r["period"]]
+        p_high = df_1d["High"].tail(days).max()
+        if (abs(p_high - close) / p_high) * 100.0 > r["pct"]:
+            return False, active_count
+
+    return True, active_count
 
 
-def cluster_levels(levels, tol=0.018):
-  if not levels:
-    return []
-  levels = sorted(levels)
-  clusters = [[levels[0]]]
-  for val in levels[1:]:
-    if abs(val - clusters[-1][-1]) / max(clusters[-1][-1], 1e-6) <= tol:
-      clusters[-1].append(val)
-    else:
-      clusters.append([val])
-  ranked = sorted(clusters, key=lambda c: len(c), reverse=True)
-  return [float(np.mean(c)) for c in ranked]
+def evaluate_stock(df_1h, df_1d, df_1w, df_1m, preset_cfg, match_mode, pro_cfg, pro_price_cfg, is_pro_mode):
+    if df_1d is None or len(df_1d) < 60:
+        return False, ""
 
+    d_last = df_1d.iloc[-1]
+    d_prev = df_1d.iloc[-2]
+    close = d_last["Close"]
+    vol = d_last["Volume"]
+    avg_vol = df_1d["Volume"].tail(20).mean()
+    high_52w = df_1d["High"].tail(252).max()
 
-def draw_sr_and_trendlines(ax, df, draw_sr=True, draw_trend=True):
-  n = len(df)
-  if n < 20:
-    return
-  h = df["High"].values
-  l = df["Low"].values
-  last_close = float(df["Close"].iloc[-1])
-  win = max(3, min(10, n // 25))
-  p_highs, p_lows = find_pivots(h, l, window=win)
+    # ---------- PRO CUSTOM MODE ----------
+    if is_pro_mode:
+        active_checks = 0
 
-  if draw_sr:
-    res_levels = cluster_levels([v for _, v in p_highs if v >= last_close * 0.98])[:2]
-    sup_levels = cluster_levels([v for _, v in p_lows if v <= last_close * 1.02])[:2]
+        if pro_cfg["rsi_1h"]["enabled"]:
+            active_checks += 1
+            if df_1h is None or df_1h["RSI14"].iloc[-1] < pro_cfg["rsi_1h"]["val"]:
+                return False, ""
+        if pro_cfg["rsi_1d"]["enabled"]:
+            active_checks += 1
+            if d_last["RSI14"] < pro_cfg["rsi_1d"]["val"]:
+                return False, ""
+        if pro_cfg["rsi_1w"]["enabled"]:
+            active_checks += 1
+            if df_1w is None or df_1w["RSI14"].iloc[-1] < pro_cfg["rsi_1w"]["val"]:
+                return False, ""
+        if pro_cfg["rsi_1m"]["enabled"]:
+            active_checks += 1
+            if df_1m is None or df_1m["RSI14"].iloc[-1] < pro_cfg["rsi_1m"]["val"]:
+                return False, ""
+        if pro_cfg["stoch_rsi"]["enabled"]:
+            active_checks += 1
+            if d_last["StochRSI_K"] < pro_cfg["stoch_rsi"]["val"]:
+                return False, ""
+        if pro_cfg["stoch_cross"]["enabled"]:
+            active_checks += 1
+            if d_last["StochRSI_K"] <= d_last["StochRSI_D"]:
+                return False, ""
+        if pro_cfg["macd_bull"]["enabled"]:
+            active_checks += 1
+            if d_last["MACD_Hist"] <= 0:
+                return False, ""
+        if pro_cfg["vwap_1h"]["enabled"]:
+            active_checks += 1
+            if df_1h is None or df_1h["Close"].iloc[-1] < df_1h["VWAP"].iloc[-1]:
+                return False, ""
+        if pro_cfg["ema_align"]["enabled"]:
+            active_checks += 1
+            if not (close > d_last["EMA22"] > d_last["EMA50"] > d_last["EMA200"]):
+                return False, ""
+        if pro_cfg["sma_align"]["enabled"]:
+            active_checks += 1
+            if not (close > d_last["SMA20"] > d_last["SMA50"] > d_last["SMA200"]):
+                return False, ""
+        if pro_cfg["adx_min"]["enabled"]:
+            active_checks += 1
+            if d_last["ADX14"] < pro_cfg["adx_min"]["val"]:
+                return False, ""
+        if pro_cfg["vol_mult"]["enabled"]:
+            active_checks += 1
+            if vol < (pro_cfg["vol_mult"]["val"] * avg_vol):
+                return False, ""
 
-    for lvl in res_levels:
-      ax.axhline(lvl, color="#d32f2f", linestyle="--", linewidth=0.95, alpha=0.75)
-      ax.text(n - 1, lvl, f" R {lvl:.1f}", color="#d32f2f", fontsize=7.5, va="bottom", ha="right")
+        passed_price, price_checks = evaluate_pro_price_rules(df_1d, pro_price_cfg)
+        if not passed_price:
+            return False, ""
+        active_checks += price_checks
 
-    for lvl in sup_levels:
-      ax.axhline(lvl, color="#2e7d32", linestyle="--", linewidth=0.95, alpha=0.75)
-      ax.text(n - 1, lvl, f" S {lvl:.1f}", color="#2e7d32", fontsize=7.5, va="top", ha="right")
+        return (active_checks > 0), "Pro Custom Match"
 
-  if draw_trend:
-    x_all = np.arange(n)
-    if len(p_lows) >= 2:
-      p1, p2 = p_lows[-2], p_lows[-1]
-      if p2[0] > p1[0]:
-        slope = (p2[1] - p1[1]) / (p2[0] - p1[0])
-        y_line = p1[1] + slope * (x_all - p1[0])
-        mask = x_all >= p1[0]
-        ax.plot(x_all[mask], y_line[mask], color="#00897b", linestyle="-.", linewidth=1.2, alpha=0.85)
+    # ---------- BEGINNER PRESETS MODE ----------
+    enabled_presets = [name for name, p in preset_cfg.items() if p["enabled"]]
+    if not enabled_presets:
+        return False, ""
 
-    if len(p_highs) >= 2:
-      p1, p2 = p_highs[-2], p_highs[-1]
-      if p2[0] > p1[0]:
-        slope = (p2[1] - p1[1]) / (p2[0] - p1[0])
-        y_line = p1[1] + slope * (x_all - p1[0])
-        mask = x_all >= p1[0]
-        ax.plot(x_all[mask], y_line[mask], color="#e53935", linestyle="-.", linewidth=1.2, alpha=0.85)
+    matched_tags = []
+    for name in enabled_presets:
+        rules = preset_cfg[name]["rules"]
+        checks = []
 
-  y_min, y_max = float(np.min(l)), float(np.max(h))
-  pad = (y_max - y_min) * 0.06
-  ax.set_ylim(y_min - pad, y_max + pad)
+        if name == "Strong Uptrend":
+            if rules["ema_stack"]["enabled"]:
+                checks.append(close > d_last["EMA22"] > d_last["EMA50"] > d_last["EMA200"])
+            if rules["rsi_min"]["enabled"]:
+                checks.append(d_last["RSI14"] >= rules["rsi_min"]["val"])
+            if rules["adx_min"]["enabled"]:
+                checks.append(d_last["ADX14"] >= rules["adx_min"]["val"])
 
+        elif name == "Consolidation Breakout":
+            box = df_1d.iloc[-21:-1]
+            if rules["box_pct"]["enabled"]:
+                checks.append(((box["High"].max() - box["Low"].min()) / box["Low"].min()) * 100.0 <= rules["box_pct"]["val"])
+            if rules["broke_box"]["enabled"]:
+                checks.append(close > box["High"].max())
+            if rules["vol_mult"]["enabled"]:
+                checks.append(vol > (rules["vol_mult"]["val"] * avg_vol))
 
-# ==========================================
-# SCREENING ENGINE
-# ==========================================
-def screen_stock(ticker, p):
-  df_1d = fetch_ohlcv(ticker, "3y" if p["use_brk_high"] else "2y", "1d")
-  if df_1d.empty or len(df_1d) < 30:
-    return False, None
+        elif name == "Near Support (Pullback)":
+            if rules["above_200"]["enabled"]:
+                checks.append(close > d_last["EMA200"])
+            if rules["near_ema"]["enabled"]:
+                tol = rules["near_ema"]["val"] / 100.0
+                checks.append(
+                    (abs(close - d_last["EMA22"]) / d_last["EMA22"] <= tol)
+                    or (abs(close - d_last["EMA50"]) / d_last["EMA50"] <= tol)
+                )
+            if rules["rsi_zone"]["enabled"]:
+                checks.append(d_last["RSI14"] <= rules["rsi_zone"]["val"])
 
-  c1d = df_1d["Close"]
-  cmp_val = float(c1d.iloc[-1])
-  metrics = {"Close": round(cmp_val, 2)}
+        elif name == "About to Breakout":
+            if rules["near_52w"]["enabled"]:
+                checks.append(((high_52w - close) / high_52w) * 100.0 <= rules["near_52w"]["val"])
+            if rules["tight_5d"]["enabled"]:
+                r5 = df_1d.tail(5)
+                checks.append(((r5["High"].max() - r5["Low"].min()) / r5["Low"].min()) * 100.0 <= rules["tight_5d"]["val"])
+            if rules["above_ema"]["enabled"]:
+                checks.append(close > d_last["EMA22"])
 
-  if p["use_rsi_1d"]:
-    v = safe_last(calc_rsi(c1d, p["rsi_len"]))
-    if np.isnan(v) or not (v > p["rsi_1d_min"]):
-      return False, None
-    metrics["RSI_1D"] = round(v, 1)
+        elif name == "Fresh Momentum":
+            if rules["min_gain"]["enabled"]:
+                checks.append(((close - d_prev["Close"]) / d_prev["Close"]) * 100.0 >= rules["min_gain"]["val"])
+            if rules["vol_mult"]["enabled"]:
+                checks.append(vol > (rules["vol_mult"]["val"] * avg_vol))
+            if rules["above_ema"]["enabled"]:
+                checks.append(close > d_last["EMA22"])
 
-  if p["use_ema"]:
-    ef = safe_last(calc_ema(c1d, p["ema_fast"]))
-    es = safe_last(calc_ema(c1d, p["ema_slow"]))
-    if np.isnan(ef) or np.isnan(es) or not (cmp_val > ef > es):
-      return False, None
-    metrics["EMA"] = "BULL"
+        if checks and all(checks):
+            matched_tags.append(name)
 
-  if p["use_sma"]:
-    sf = safe_last(calc_sma(c1d, p["sma_fast"]))
-    ss = safe_last(calc_sma(c1d, p["sma_slow"]))
-    if np.isnan(sf) or np.isnan(ss) or not (cmp_val > sf > ss):
-      return False, None
-    metrics["SMA"] = "BULL"
-
-  if p["use_macd"]:
-    ml, ms = calc_macd(c1d)
-    if np.isnan(safe_last(ml)) or np.isnan(safe_last(ms)) or not (safe_last(ml) > safe_last(ms)):
-      return False, None
-    metrics["MACD"] = "BULL"
-
-  if p["use_adx"]:
-    av = safe_last(calc_adx(df_1d, 14))
-    if np.isnan(av) or not (av >= p["adx_min"]):
-      return False, None
-    metrics["ADX"] = round(av, 1)
-
-  if p["use_vol_1d"]:
-    vs = safe_last(calc_sma(df_1d["Volume"], 20))
-    if np.isnan(vs) or not (float(df_1d["Volume"].iloc[-1]) > vs * p["vol_mult"]):
-      return False, None
-    metrics["Vol"] = "SURGE"
-
-  if p["use_brk_high"]:
-    n = min(int(p["brk_days"]), len(df_1d))
-    if not ((cmp_val * p["brk_mult"]) > float(df_1d["High"].tail(n).max())):
-      return False, None
-    metrics[f"Max{n}"] = "PASS"
-
-  if p["use_rsi_1w"]:
-    df_1w = fetch_ohlcv(ticker, "5y", "1wk")
-    v = safe_last(calc_rsi(df_1w["Close"], p["rsi_len"])) if not df_1w.empty else np.nan
-    if np.isnan(v) or not (v > p["rsi_1w_min"]):
-      return False, None
-    metrics["RSI_1W"] = round(v, 1)
-
-  if p["use_rsi_1m"]:
-    df_1m = fetch_ohlcv(ticker, "max", "1mo")
-    v = safe_last(calc_rsi(df_1m["Close"], p["rsi_len"])) if not df_1m.empty else np.nan
-    if np.isnan(v) or not (v > p["rsi_1m_min"]):
-      return False, None
-    metrics["RSI_1M"] = round(v, 1)
-
-  if p["use_rsi_1h"]:
-    df_1h = fetch_ohlcv(ticker, "1mo", "1h")
-    v = safe_last(calc_rsi(df_1h["Close"], p["rsi_len"])) if not df_1h.empty else np.nan
-    if np.isnan(v) or not (v > p["rsi_1h_min"]):
-      return False, None
-    metrics["RSI_1H"] = round(v, 1)
-
-  return True, metrics
-
-
-# ==========================================
-# FAST VECTORIZED VERTICAL CHART & PDF EXPORT
-# ==========================================
-def draw_candles(ax, df, title, p):
-  if df.empty or len(df) < 10:
-    ax.set_title(f"{title} — Insufficient Data", fontsize=10, loc="left")
-    return
-
-  x = np.arange(len(df))
-  o, h, l, c = df["Open"].values, df["High"].values, df["Low"].values, df["Close"].values
-  colors = np.where(c >= o, "#26a69a", "#ef5350")
-  bottoms = np.minimum(o, c)
-  heights = np.maximum(np.abs(c - o), (h - l) * 0.02)
-
-  ax.vlines(x, l, h, color=colors, linewidth=0.8)
-  ax.bar(x, heights, bottom=bottoms, width=0.64, color=colors, edgecolor=colors, linewidth=0.4)
-
-  handles, tags = [], []
-  close_s = df["Close"]
-  if p["use_ema"]:
-    for ln, col in [(p["ema_fast"], "#1e88e5"), (p["ema_slow"], "#fb8c00")]:
-      s = calc_ema(close_s, ln)
-      v = safe_last(s)
-      if not np.isnan(v):
-        ax.plot(x, s.values, color=col, lw=1.3)
-        handles.append(Line2D([0], [0], color=col, lw=1.5, label=f"EMA{ln}: {v:.2f}"))
-        tags.append(f"EMA{ln}={v:.2f}")
-
-  if p["use_sma"]:
-    for ln, col in [(p["sma_fast"], "#8e24aa"), (p["sma_slow"], "#6d4c41")]:
-      s = calc_sma(close_s, ln)
-      v = safe_last(s)
-      if not np.isnan(v):
-        ax.plot(x, s.values, color=col, lw=1.2, ls="--")
-        handles.append(Line2D([0], [0], color=col, lw=1.4, ls="--", label=f"SMA{ln}: {v:.2f}"))
-        tags.append(f"SMA{ln}={v:.2f}")
-
-  if p["draw_sr"] or p["draw_trend"]:
-    draw_sr_and_trendlines(ax, df, draw_sr=p["draw_sr"], draw_trend=p["draw_trend"])
-
-  rv = safe_last(calc_rsi(close_s, p["rsi_len"]))
-  if not np.isnan(rv):
-    tags.append(f"RSI({p['rsi_len']})={rv:.1f}")
-  if p["use_adx"]:
-    av = safe_last(calc_adx(df, 14))
-    if not np.isnan(av):
-      tags.append(f"ADX={av:.1f}")
-
-  step = max(1, len(df) // 6)
-  ax.set_xticks(x[::step])
-  ax.set_xticklabels([d.strftime("%d %b %y") for d in df.index[::step]], fontsize=8)
-  ax.grid(True, linestyle=":", alpha=0.5)
-  ax.set_title(f"{title}\n{' | '.join(tags)}", fontsize=9.5, loc="left")
-  if handles:
-    ax.legend(handles=handles, loc="upper left", fontsize=8, framealpha=0.85)
-
-
-def generate_vertical_chart(ticker, metrics, p, save_dir):
-  frames = []
-  if p["plot_1h"]:
-    df_1h = fetch_ohlcv(ticker, "730d", "1h").tail(int(p["1h_bars"]))
-    frames.append((f"Hourly (1H) — Last {len(df_1h)} Bars", df_1h))
-  if p["plot_1d"]:
-    df_1d = fetch_ohlcv(ticker, "2y", "1d")
-    frames.append((f"Daily (1D) — 2 Year ({len(df_1d)} Bars)", df_1d))
-  if p["plot_1w"]:
-    df_1w = fetch_ohlcv(ticker, "5y", "1wk")
-    frames.append((f"Weekly (1W) — 5 Year ({len(df_1w)} Bars)", df_1w))
-  if p["plot_1m"]:
-    df_1m = fetch_ohlcv(ticker, "max", "1mo").tail(180)
-    frames.append((f"Monthly (1M) — Long-Term ({len(df_1m)} Mo)", df_1m))
-
-  if not frames:
-    return None, None
-
-  sym = ticker.replace(".NS", "")
-  fig, axes = plt.subplots(len(frames), 1, figsize=(10, 3.8 * len(frames)))
-  if len(frames) == 1:
-    axes = [axes]
-
-  info = " | ".join(f"{k}: {v}" for k, v in metrics.items())
-  fig.suptitle(f"{sym} | {info}", fontsize=11, fontweight="bold", y=1.005)
-  for ax, (title, data) in zip(axes, frames):
-    draw_candles(ax, data, title, p)
-
-  plt.tight_layout()
-  buf = io.BytesIO()
-  plt.savefig(buf, format="png", dpi=130, bbox_inches="tight")
-  plt.close(fig)
-  img_bytes = buf.getvalue()
-
-  out_path = None
-  if save_dir:
-    try:
-      out_path = os.path.join(save_dir, f"{sym}_vertical.png")
-      with open(out_path, "wb") as f:
-        f.write(img_bytes)
-    except Exception:
-      out_path = None
-
-  return out_path, img_bytes
-
-
-def export_chart_book_pdf(shortlisted_items, watchlist_name):
-  if not shortlisted_items:
-    return None
-  save_dir = get_writable_save_dir("ChartBooks")
-  if not save_dir:
-    return None
-
-  date_tag = datetime.now().strftime("%d%b")
-  pdf_name = f"{watchlist_name}_Breakouts_{date_tag}.pdf"
-  pdf_path = os.path.join(save_dir, pdf_name)
-
-  pil_pages = [Image.open(io.BytesIO(item["bytes"])).convert("RGB") for item in shortlisted_items]
-  pil_pages[0].save(
-      pdf_path,
-      "PDF",
-      resolution=130.0,
-      save_all=True,
-      append_images=pil_pages[1:],
-  )
-  return pdf_path
+    if match_mode == "ALL":
+        return (len(matched_tags) == len(enabled_presets)), " + ".join(matched_tags)
+    return (len(matched_tags) > 0), " + ".join(matched_tags)
 
 
 # ==========================================
-# NATIVE ANDROID FLET 1.0 UI
+# 4. 4-TIMEFRAME STACKED CHART RENDERER
+# ==========================================
+def render_stacked_chart(ticker, df_1h, df_1d, df_1w, df_1m, reason_tag, dpi=100):
+    fig, axes = plt.subplots(4, 1, figsize=(9, 13), dpi=dpi)
+    fig.patch.set_facecolor("#0B0F19")
+
+    panels = [
+        ("1H (Hourly) • VWAP & EMA 22", df_1h, axes[0], True),
+        ("1D (Daily) • EMA 22 / 50 / 200", df_1d, axes[1], False),
+        ("1W (Weekly) • Swing Trend", df_1w, axes[2], False),
+        ("1M (Monthly) • Long-Term Structure", df_1m, axes[3], False),
+    ]
+
+    for title, df, ax, is_hourly in panels:
+        ax.set_facecolor("#0F172A")
+        if df is None or len(df) < 5:
+            ax.text(0.5, 0.5, f"No Data ({title})", color="#64748B", ha="center", va="center")
+            continue
+
+        df_p = df.tail(45)
+        x = range(len(df_p))
+
+        for i, (_, row) in enumerate(df_p.iterrows()):
+            color = "#10B981" if row["Close"] >= row["Open"] else "#EF4444"
+            ax.plot([i, i], [row["Low"], row["High"]], color=color, linewidth=1.1)
+            body_h = abs(row["Close"] - row["Open"])
+            ax.bar(i, max(body_h, 0.01), bottom=min(row["Open"], row["Close"]),
+                   color=color, width=0.6, align="center")
+
+        if "EMA22" in df_p:
+            ax.plot(x, df_p["EMA22"], color="#F59E0B", linewidth=1.0, label="EMA22")
+        if "EMA50" in df_p:
+            ax.plot(x, df_p["EMA50"], color="#3B82F6", linewidth=1.0, label="EMA50")
+        if not is_hourly and "EMA200" in df_p:
+            ax.plot(x, df_p["EMA200"], color="#A855F7", linewidth=1.0, label="EMA200")
+        if is_hourly and "VWAP" in df_p:
+            ax.plot(x, df_p["VWAP"], color="#06B6D4", linewidth=1.2, label="VWAP")
+
+        rsi_val = df_p["RSI14"].iloc[-1] if "RSI14" in df_p else 0.0
+        ax.set_title(f"{title}  |  RSI(14): {rsi_val:.1f}", color="#E2E8F0", fontsize=9.5, loc="left")
+        ax.tick_params(colors="#94A3B8", labelsize=7.5)
+        ax.grid(True, color="#1E293B", linestyle="--", linewidth=0.5)
+
+    cmp_price = df_1d["Close"].iloc[-1]
+    plt.suptitle(f"{ticker}  |  CMP: Rs.{cmp_price:,.2f}  |  {reason_tag}",
+                 color="#38BDF8", fontsize=12, fontweight="bold")
+    plt.tight_layout(rect=[0, 0, 1, 0.97])
+
+    safe_name = ticker.replace(".", "_").replace("&", "_")
+    chart_path = os.path.join(OUTPUT_DIR, f"{safe_name}_stacked.png")
+    plt.savefig(chart_path, facecolor=fig.get_facecolor())
+    plt.clf()
+    plt.close("all")
+    gc.collect()
+    return chart_path
+
+
+# ==========================================
+# 5. FLET ANDROID UI APPLICATION
 # ==========================================
 def main(page: ft.Page):
-  page.title = "NSE Trending Screener"
-  page.theme_mode = ft.ThemeMode.LIGHT
-  page.scroll = ft.ScrollMode.AUTO
-  page.padding = 14
+    page.title = "NSE Trending Screener"
+    page.theme_mode = ft.ThemeMode.DARK
+    page.bgcolor = "#0B0F19"
+    page.padding = 12
+    page.scroll = ft.ScrollMode.AUTO
 
-  state = {"charts": [], "idx": 0, "shortlist": [], "watchlist": "NIFTY500", "range_tag": "1-50"}
+    # App State
+    all_screened_charts = []
+    shortlisted_charts = []
+    current_index = [0]
+    stop_flag = [False]
 
-  # Watchlist & Batch Range Controls
-  dd_watch = ft.Dropdown(
-      label="Watchlist",
-      value="NIFTY500",
-      options=[ft.dropdown.Option("NIFTY500"), ft.dropdown.Option("NIFTY750"), ft.dropdown.Option("ALL_NSE")],
-      expand=True,
-  )
-  tf_start = ft.TextField(label="Start #", value="1", width=95, keyboard_type=ft.KeyboardType.NUMBER)
-  tf_limit = ft.TextField(label="Batch (0=All)", value="50", width=115, keyboard_type=ft.KeyboardType.NUMBER)
+    # Granular Beginner Presets Config
+    preset_config = {
+        "Strong Uptrend": {
+            "enabled": True,
+            "rules": {
+                "ema_stack": {"enabled": True, "label": "Price > EMA 22 > 50 > 200", "val": None},
+                "rsi_min":   {"enabled": True, "label": "Daily RSI >=", "val": 55.0},
+                "adx_min":   {"enabled": True, "label": "ADX (14) >=", "val": 22.0},
+            },
+        },
+        "Consolidation Breakout": {
+            "enabled": True,
+            "rules": {
+                "box_pct":   {"enabled": True, "label": "20D Box Range <= %", "val": 10.0},
+                "broke_box": {"enabled": True, "label": "Close > 20D High", "val": None},
+                "vol_mult":  {"enabled": True, "label": "Volume > 20D Avg x", "val": 1.5},
+            },
+        },
+        "Near Support (Pullback)": {
+            "enabled": False,
+            "rules": {
+                "above_200": {"enabled": True, "label": "Close > EMA 200", "val": None},
+                "near_ema":  {"enabled": True, "label": "Within % of EMA 22/50", "val": 2.5},
+                "rsi_zone":  {"enabled": True, "label": "Daily RSI <=", "val": 55.0},
+            },
+        },
+        "About to Breakout": {
+            "enabled": False,
+            "rules": {
+                "near_52w":  {"enabled": True, "label": "Within % of 52W High", "val": 4.5},
+                "tight_5d":  {"enabled": True, "label": "5D Tight Range <= %", "val": 5.0},
+                "above_ema": {"enabled": True, "label": "Price > EMA 22", "val": None},
+            },
+        },
+        "Fresh Momentum": {
+            "enabled": False,
+            "rules": {
+                "min_gain":  {"enabled": True, "label": "Today's Gain >= %", "val": 3.5},
+                "vol_mult":  {"enabled": True, "label": "Volume > 20D Avg x", "val": 2.0},
+                "above_ema": {"enabled": True, "label": "Price > EMA 22", "val": None},
+            },
+        },
+    }
 
-  def on_next_batch(e):
-    cur_start = max(1, int(tf_start.value or 1))
-    batch = max(1, int(tf_limit.value or 50))
-    tf_start.value = str(cur_start + batch)
-    page.update()
+    # Pro Technical Indicators Config
+    pro_config = {
+        "rsi_1h":      {"enabled": False, "label": "1H RSI >=", "val": 55.0},
+        "rsi_1d":      {"enabled": True,  "label": "Daily RSI >=", "val": 58.0},
+        "rsi_1w":      {"enabled": True,  "label": "Weekly RSI >=", "val": 55.0},
+        "rsi_1m":      {"enabled": False, "label": "Monthly RSI >=", "val": 55.0},
+        "stoch_rsi":   {"enabled": False, "label": "Stoch RSI %K >=", "val": 60.0},
+        "stoch_cross": {"enabled": False, "label": "Stoch RSI %K > %D (Bullish)", "val": None},
+        "macd_bull":   {"enabled": True,  "label": "MACD > Signal (Bullish)", "val": None},
+        "vwap_1h":     {"enabled": False, "label": "1H Price > VWAP", "val": None},
+        "ema_align":   {"enabled": True,  "label": "EMA Stack (22 > 50 > 200)", "val": None},
+        "sma_align":   {"enabled": False, "label": "SMA Stack (20 > 50 > 200)", "val": None},
+        "adx_min":     {"enabled": False, "label": "ADX (14) >=", "val": 20.0},
+        "vol_mult":    {"enabled": False, "label": "Volume > 20D Avg x", "val": 1.5},
+    }
 
-  def on_reset_batch(e):
-    tf_start.value = "1"
-    page.update()
+    # Pro Dynamic Lookback Price Rules
+    pro_price_rules = {
+        "near_high": {
+            "enabled": True,
+            "label": "Close within % BELOW Period High",
+            "period": "1Y / 52W (252D)",
+            "pct": 5.0,
+        },
+        "above_high": {
+            "enabled": False,
+            "label": "Breakout % ABOVE Prior Period High",
+            "period": "6M (126D)",
+            "pct": 2.0,
+        },
+        "near_low": {
+            "enabled": False,
+            "label": "Close within % ABOVE Period Low",
+            "period": "3M (63D)",
+            "pct": 5.0,
+        },
+        "near_support": {
+            "enabled": False,
+            "label": "Near Support (EMA / Swing Low) %",
+            "period": "1M (21D)",
+            "pct": 2.5,
+        },
+        "near_resistance": {
+            "enabled": False,
+            "label": "Near Resistance (Swing High) %",
+            "period": "3M (63D)",
+            "pct": 2.5,
+        },
+    }
 
-  btn_next = ft.Button("Next Batch →", on_click=on_next_batch, height=44)
-  btn_reset = ft.Button("Reset #1", on_click=on_reset_batch, height=44)
+    # --- UI Helpers ---
+    def build_rule_row(rule_dict):
+        def on_check(e):
+            rule_dict["enabled"] = e.control.value
 
-  # Multi-Timeframe RSI (Portrait-friendly)
-  cb_rsi_1d = ft.Checkbox(label="Daily (1D) RSI >", value=True)
-  tf_rsi_1d = ft.TextField(value="55", width=85, keyboard_type=ft.KeyboardType.NUMBER)
-  cb_rsi_1w = ft.Checkbox(label="Weekly (1W) RSI >", value=True)
-  tf_rsi_1w = ft.TextField(value="50", width=85, keyboard_type=ft.KeyboardType.NUMBER)
-  cb_rsi_1m = ft.Checkbox(label="Monthly (1M) RSI >", value=True)
-  tf_rsi_1m = ft.TextField(value="55", width=85, keyboard_type=ft.KeyboardType.NUMBER)
-  cb_rsi_1h = ft.Checkbox(label="Hourly (1H) RSI >", value=False)
-  tf_rsi_1h = ft.TextField(value="50", width=85, keyboard_type=ft.KeyboardType.NUMBER)
+        controls = [
+            ft.Checkbox(label=rule_dict["label"], value=rule_dict["enabled"], on_change=on_check)
+        ]
+        if rule_dict["val"] is not None:
+            def on_num(e):
+                try:
+                    rule_dict["val"] = float(e.control.value)
+                except ValueError:
+                    pass
+            controls.append(
+                ft.TextField(
+                    value=str(rule_dict["val"]),
+                    width=72,
+                    height=36,
+                    text_size=12,
+                    content_padding=6,
+                    keyboard_type=ft.KeyboardType.NUMBER,
+                    on_change=on_num,
+                )
+            )
+        return ft.Row(controls, alignment=ft.MainAxisAlignment.SPACE_BETWEEN)
 
-  # Trend Controls
-  cb_ema = ft.Checkbox(label="EMA (C>F>S)", value=True)
-  tf_ef = ft.TextField(label="Fast", value="20", width=75, keyboard_type=ft.KeyboardType.NUMBER)
-  tf_es = ft.TextField(label="Slow", value="50", width=75, keyboard_type=ft.KeyboardType.NUMBER)
+    def build_preset_card(name):
+        p_data = preset_config[name]
+        rules_col = ft.Column(
+            visible=False,
+            spacing=4,
+            controls=[build_rule_row(r) for r in p_data["rules"].values()],
+        )
 
-  cb_sma = ft.Checkbox(label="SMA (C>F>S)", value=False)
-  tf_sf = ft.TextField(label="Fast", value="20", width=75, keyboard_type=ft.KeyboardType.NUMBER)
-  tf_ss = ft.TextField(label="Slow", value="50", width=75, keyboard_type=ft.KeyboardType.NUMBER)
+        def toggle_preset(e):
+            p_data["enabled"] = e.control.value
 
-  cb_macd = ft.Checkbox(label="MACD Bullish", value=True)
-  cb_adx = ft.Checkbox(label="ADX >=", value=False)
-  tf_adx = ft.TextField(value="20", width=75, keyboard_type=ft.KeyboardType.NUMBER)
-
-  # Volume & Breakout Controls
-  cb_vol = ft.Checkbox(label="1D Vol > SMA20 x", value=False)
-  tf_vol = ft.TextField(value="1.2", width=75, keyboard_type=ft.KeyboardType.NUMBER)
-
-  cb_brk = ft.Checkbox(label="Close*Mult > Max High", value=False)
-  tf_brk_m = ft.TextField(label="Mult", value="1.05", width=75, keyboard_type=ft.KeyboardType.NUMBER)
-  tf_brk_d = ft.TextField(label="Days", value="200", width=85, keyboard_type=ft.KeyboardType.NUMBER)
-
-  # Chart Timeframes, S/R, Trendlines & Direct PNG Folder Save
-  cb_1h = ft.Checkbox(label="1H", value=True)
-  cb_1d = ft.Checkbox(label="1D (2Y)", value=True)
-  cb_1w = ft.Checkbox(label="1W (5Y)", value=True)
-  cb_1m = ft.Checkbox(label="1M", value=True)
-  cb_sr = ft.Checkbox(label="Support & Resistance", value=True)
-  cb_trend = ft.Checkbox(label="Auto Trendlines", value=True)
-  cb_save_png = ft.Checkbox(label="Save All PNGs to Folder", value=True)
-  tf_1h_bars = ft.TextField(label="1H Bars", value="250", width=105, keyboard_type=ft.KeyboardType.NUMBER)
-
-  status_txt = ft.Text("", size=13, weight=ft.FontWeight.W_500)
-  pbar = ft.ProgressBar(value=0, visible=False)
-  results_col = ft.Column(spacing=10)
-
-  # ==========================================
-  # OPTIONAL SWIPEABLE GALLERY & PDF ADD-ON
-  # ==========================================
-  gallery_header = ft.Text("", size=16, weight=ft.FontWeight.BOLD)
-  gallery_sub = ft.Text("", size=12)
-  gallery_img = ft.Image(src=b"", fit=ft.BoxFit.CONTAIN, visible=False)
-  shortlist_txt = ft.Text("Shortlisted (0): None yet", size=12, weight=ft.FontWeight.W_500)
-  action_status_txt = ft.Text("", size=12)
-
-  def refresh_gallery():
-    charts = state["charts"]
-    idx = state["idx"]
-    sl_syms = [x["sym"] for x in state["shortlist"]]
-    shortlist_txt.value = f"Shortlisted ({len(sl_syms)}): {', '.join(sl_syms) if sl_syms else 'None yet'}"
-    btn_export_pdf.disabled = len(state["shortlist"]) == 0
-
-    if not charts:
-      gallery_container.visible = False
-    elif idx >= len(charts):
-      gallery_header.value = f"Review Complete ({len(charts)}/{len(charts)})"
-      gallery_sub.value = "Tap 'Export Chart Book (PDF)' below or 'Review Again'."
-      gallery_img.visible = False
-      btn_discard.disabled = True
-      btn_shortlist.disabled = True
-    else:
-      item = charts[idx]
-      gallery_header.value = f"{idx + 1}/{len(charts)} — {item['sym']} (₹{item['metrics']['Close']})"
-      gallery_sub.value = "Swipe Right = Shortlist | Swipe Left = Discard\n" + " | ".join(
-          f"{k}:{v}" for k, v in item["metrics"].items() if k != "Close"
-      )
-      gallery_img.src = item["bytes"]
-      gallery_img.visible = True
-      btn_discard.disabled = False
-      btn_shortlist.disabled = False
-    page.update()
-
-  def decide_current(keep: bool):
-    if state["idx"] < len(state["charts"]):
-      item = state["charts"][state["idx"]]
-      if keep and all(x["sym"] != item["sym"] for x in state["shortlist"]):
-        state["shortlist"].append(item)
-      state["idx"] += 1
-      refresh_gallery()
-
-  def on_swipe(e: ft.DragEndEvent):
-    vel = getattr(e, "primary_velocity", 0) or 0
-    if vel > 150:
-      decide_current(True)
-    elif vel < -150:
-      decide_current(False)
-
-  def on_toggle_gallery(e):
-    gallery_container.visible = not gallery_container.visible
-    btn_toggle_gallery.text = "Hide Swipe Gallery" if gallery_container.visible else "Open Swipe Gallery (Add-On)"
-    if gallery_container.visible:
-      refresh_gallery()
-    page.update()
-
-  def on_save_all_pngs(e):
-    if not state["charts"]:
-      return
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    folder = f"TrendingCharts_{state['watchlist']}_{state['range_tag']}_{stamp}"
-    save_dir = get_writable_save_dir(folder)
-    if not save_dir:
-      action_status_txt.value = "Could not access mobile storage."
-      page.update()
-      return
-    saved_cnt = 0
-    for item in state["charts"]:
-      try:
-        with open(os.path.join(save_dir, f"{item['sym']}_vertical.png"), "wb") as f:
-          f.write(item["bytes"])
-        saved_cnt += 1
-      except Exception:
-        pass
-    action_status_txt.value = f"Saved {saved_cnt} PNG images to:\n{save_dir}"
-    page.update()
-
-  def on_export_pdf(e):
-    if not state["shortlist"]:
-      action_status_txt.value = "Shortlist at least 1 stock in Swipe Gallery first."
-      page.update()
-      return
-    action_status_txt.value = "Generating Chart Book PDF..."
-    page.update()
-    try:
-      pdf_path = export_chart_book_pdf(state["shortlist"], state["watchlist"])
-      action_status_txt.value = f"Chart Book PDF saved:\n{pdf_path}" if pdf_path else "Could not write PDF."
-    except Exception as ex:
-      action_status_txt.value = f"PDF Error: {ex}"
-    page.update()
-
-  btn_toggle_gallery = ft.Button("Open Swipe Gallery (Add-On)", on_click=on_toggle_gallery, height=44)
-  btn_save_pngs = ft.Button("Save All PNGs Now", icon=ft.Icons.DOWNLOAD, on_click=on_save_all_pngs, height=44)
-  addon_bar = ft.Row([btn_toggle_gallery, btn_save_pngs], wrap=True, visible=False)
-
-  btn_discard = ft.Button("✕ Discard", on_click=lambda e: decide_current(False), height=44)
-  btn_shortlist = ft.Button("✓ Shortlist", on_click=lambda e: decide_current(True), height=44)
-  btn_review = ft.Button("Review Again", on_click=lambda e: (state.update({"idx": 0}), refresh_gallery()), height=40)
-  btn_export_pdf = ft.Button(
-      "Export Chart Book (PDF)",
-      icon=ft.Icons.PICTURE_AS_PDF,
-      on_click=on_export_pdf,
-      disabled=True,
-      width=360,
-      height=46,
-  )
-
-  swipe_card = ft.GestureDetector(
-      on_horizontal_drag_end=on_swipe,
-      content=ft.Container(
-          padding=8,
-          border=ft.Border.all(1, "#cbd5e1"),
-          border_radius=10,
-          content=ft.Column([gallery_header, gallery_sub, gallery_img], spacing=6),
-      ),
-  )
-
-  gallery_container = ft.Column(
-      visible=False,
-      spacing=10,
-      controls=[
-          swipe_card,
-          ft.Row([btn_discard, btn_shortlist, btn_review], wrap=True),
-          shortlist_txt,
-          btn_export_pdf,
-      ],
-  )
-
-  # ==========================================
-  # SCAN WORKER
-  # ==========================================
-  def run_scan(e):
-    btn_scan.disabled = True
-    pbar.visible = True
-    pbar.value = 0
-    results_col.controls.clear()
-    state["charts"] = []
-    state["idx"] = 0
-    state["shortlist"] = []
-    state["watchlist"] = dd_watch.value
-    gallery_container.visible = False
-    btn_toggle_gallery.text = "Open Swipe Gallery (Add-On)"
-    addon_bar.visible = False
-    action_status_txt.value = ""
-    status_txt.value = "Fetching NSE watchlist..."
-    page.update()
-
-    def worker():
-      try:
-        start_num = max(1, int(tf_start.value or 1))
-        limit = max(0, int(tf_limit.value or 50))
-        p = {
-            "watchlist": dd_watch.value,
-            "rsi_len": 14,
-            "use_rsi_1d": cb_rsi_1d.value,
-            "rsi_1d_min": float(tf_rsi_1d.value or 55),
-            "use_rsi_1w": cb_rsi_1w.value,
-            "rsi_1w_min": float(tf_rsi_1w.value or 50),
-            "use_rsi_1m": cb_rsi_1m.value,
-            "rsi_1m_min": float(tf_rsi_1m.value or 55),
-            "use_rsi_1h": cb_rsi_1h.value,
-            "rsi_1h_min": float(tf_rsi_1h.value or 50),
-            "use_ema": cb_ema.value,
-            "ema_fast": int(tf_ef.value or 20),
-            "ema_slow": int(tf_es.value or 50),
-            "use_sma": cb_sma.value,
-            "sma_fast": int(tf_sf.value or 20),
-            "sma_slow": int(tf_ss.value or 50),
-            "use_macd": cb_macd.value,
-            "use_adx": cb_adx.value,
-            "adx_min": float(tf_adx.value or 20),
-            "use_vol_1d": cb_vol.value,
-            "vol_mult": float(tf_vol.value or 1.2),
-            "use_brk_high": cb_brk.value,
-            "brk_mult": float(tf_brk_m.value or 1.05),
-            "brk_days": int(tf_brk_d.value or 200),
-            "plot_1h": cb_1h.value,
-            "plot_1d": cb_1d.value,
-            "plot_1w": cb_1w.value,
-            "plot_1m": cb_1m.value,
-            "draw_sr": cb_sr.value,
-            "draw_trend": cb_trend.value,
-            "save_png": cb_save_png.value,
-            "1h_bars": int(tf_1h_bars.value or 250),
-        }
-
-        all_tickers = get_nse_tickers(p["watchlist"])
-        total_n = len(all_tickers)
-        start_idx = start_num - 1
-        if start_idx >= total_n:
-          status_txt.value = f"Start #{start_num} is past the end of {p['watchlist']} ({total_n} stocks). Tap Reset #1."
-          return
-
-        tickers = all_tickers[start_idx : start_idx + limit] if limit > 0 else all_tickers[start_idx:]
-        end_num = start_idx + len(tickers)
-        state["range_tag"] = f"{start_num}-{end_num}"
-
-        matches = []
-        for i, t in enumerate(tickers, 1):
-          status_txt.value = f"Scanning #{start_num + i - 1} ({i}/{len(tickers)} of {start_num}–{end_num}/{total_n}): {t.replace('.NS', '')}"
-          pbar.value = i / len(tickers)
-          page.update()
-          ok, m = screen_stock(t, p)
-          if ok:
-            matches.append((t, m))
-          if i % 25 == 0:
-            time.sleep(0.2)
-
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        save_dir = get_writable_save_dir(f"TrendingCharts_{p['watchlist']}_{start_num}-{end_num}_{stamp}") if p["save_png"] else None
-
-        if not matches:
-          status_txt.value = f"No matches in #{start_num}–{end_num} of {total_n}. Tap 'Next Batch →' to scan further."
-        else:
-          for i, (t, m) in enumerate(matches, 1):
-            sym = t.replace(".NS", "")
-            status_txt.value = f"Plotting {i}/{len(matches)}: {sym}..."
-            pbar.value = i / len(matches)
+        def toggle_expand(e):
+            rules_col.visible = not rules_col.visible
             page.update()
-            path, img_bytes = generate_vertical_chart(t, m, p, save_dir)
-            if img_bytes:
-              state["charts"].append({"sym": sym, "metrics": m, "bytes": img_bytes})
-              results_col.controls.append(
-                  ft.ExpansionTile(
-                      title=ft.Text(f"{sym} — ₹{m['Close']}", weight=ft.FontWeight.BOLD),
-                      subtitle=ft.Text(" | ".join(f"{k}:{v}" for k, v in m.items() if k != "Close"), size=11),
-                      controls=[ft.Image(src=img_bytes, fit=ft.BoxFit.CONTAIN)],
-                  )
-              )
-              page.update()
 
-          addon_bar.visible = True
-          loc = save_dir if save_dir else "In-app view only (tap 'Save All PNGs Now' to download)"
-          status_txt.value = f"Done (#{start_num}–{end_num}/{total_n})! {len(matches)} charts ready.\nPNG Folder: {loc}"
-      except Exception as ex:
-        status_txt.value = f"Error: {ex}"
-      finally:
-        pbar.visible = False
-        btn_scan.disabled = False
+        return ft.Container(
+            bgcolor="#111827",
+            border=ft.border.all(1, "#1E293B"),
+            border_radius=8,
+            padding=8,
+            content=ft.Column([
+                ft.Row([
+                    ft.Checkbox(label=name, value=p_data["enabled"], on_change=toggle_preset),
+                    ft.IconButton(icon=ft.Icons.TUNE, icon_size=18, tooltip="Adjust sub-rules", on_click=toggle_expand),
+                ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                rules_col,
+            ], spacing=4),
+        )
+
+    def build_price_rule_row(rule_dict):
+        def on_check(e):
+            rule_dict["enabled"] = e.control.value
+
+        def on_period(e):
+            rule_dict["period"] = e.control.value
+
+        def on_pct(e):
+            try:
+                rule_dict["pct"] = float(e.control.value)
+            except ValueError:
+                pass
+
+        return ft.Container(
+            bgcolor="#0F172A",
+            border_radius=6,
+            padding=6,
+            content=ft.Column([
+                ft.Checkbox(label=rule_dict["label"], value=rule_dict["enabled"], on_change=on_check),
+                ft.Row([
+                    ft.Dropdown(
+                        value=rule_dict["period"],
+                        options=[ft.dropdown.Option(k) for k in LOOKBACK_DAYS.keys()],
+                        width=165,
+                        height=38,
+                        text_size=12,
+                        content_padding=6,
+                        on_change=on_period,
+                    ),
+                    ft.TextField(
+                        label="%",
+                        value=str(rule_dict["pct"]),
+                        width=75,
+                        height=38,
+                        text_size=12,
+                        content_padding=6,
+                        keyboard_type=ft.KeyboardType.NUMBER,
+                        on_change=on_pct,
+                    ),
+                ], spacing=10),
+            ], spacing=4),
+        )
+
+    # --- Controls ---
+    custom_tickers_input = ft.TextField(
+        label="Custom Tickers (optional, comma-separated, e.g. ZOMATO.NS, HAL.NS)",
+        hint_text="Leave blank to scan NIFTY 50",
+        text_size=12,
+        height=44,
+    )
+
+    dpi_dropdown = ft.Dropdown(
+        label="Chart Quality",
+        value="100",
+        options=[
+            ft.dropdown.Option("100", "Fast (100 DPI)"),
+            ft.dropdown.Option("150", "HD (150 DPI)"),
+        ],
+        width=160,
+        height=44,
+        text_size=12,
+    )
+
+    match_mode_radio = ft.RadioGroup(
+        value="ANY",
+        content=ft.Row([
+            ft.Radio(value="ANY", label="Match ANY checked (OR)"),
+            ft.Radio(value="ALL", label="Match ALL checked (AND)"),
+        ]),
+    )
+
+    presets_panel = ft.Column(
+        controls=[match_mode_radio] + [build_preset_card(n) for n in preset_config],
+        spacing=6,
+    )
+
+    pro_panel = ft.Container(
+        visible=False,
+        bgcolor="#111827",
+        border=ft.border.all(1, "#1E293B"),
+        border_radius=8,
+        padding=10,
+        content=ft.Column(
+            controls=(
+                [ft.Text("Pro Technical Indicators", color="#38BDF8", weight=ft.FontWeight.BOLD)]
+                + [build_rule_row(r) for r in pro_config.values()]
+                + [ft.Divider(color="#1E293B"),
+                   ft.Text("Dynamic High / Low / S&R Rules", color="#38BDF8", weight=ft.FontWeight.BOLD)]
+                + [build_price_rule_row(r) for r in pro_price_rules.values()]
+            ),
+            spacing=5,
+        ),
+    )
+
+    def on_tab_change(e):
+        is_pro = mode_tabs.selected_index == 1
+        presets_panel.visible = not is_pro
+        pro_panel.visible = is_pro
         page.update()
 
-    threading.Thread(target=worker, daemon=True).start()
+    mode_tabs = ft.Tabs(
+        selected_index=0,
+        tabs=[
+            ft.Tab(text="BEGINNER PRESETS", icon=ft.Icons.LIGHTBULB_OUTLINE),
+            ft.Tab(text="PRO CUSTOM MODE", icon=ft.Icons.TUNE),
+        ],
+        on_change=on_tab_change,
+    )
 
-  btn_scan = ft.Button(
-      "Scan & Save Charts to Folder",
-      icon=ft.Icons.SEARCH,
-      on_click=run_scan,
-      width=360,
-      height=48,
-  )
+    # --- Gallery & PDF Controls ---
+    progress_bar = ft.ProgressBar(width=360, color="#06B6D4", visible=False)
+    status_label = ft.Text("Ready to scan.", color="#94A3B8", size=12)
+    counter_label = ft.Text("Stock 0 of 0 • 0 Shortlisted", color="#E2E8F0", weight=ft.FontWeight.BOLD)
+    chart_image = ft.Image(src="", fit=ft.ImageFit.CONTAIN, height=460, visible=False)
+    empty_msg = ft.Text("Run a scan to generate swipeable 4-timeframe charts.", color="#64748B")
 
-  disclaimer_banner = ft.Container(
-      padding=8,
-      border_radius=8,
-      bgcolor="#f1f5f9",
-      content=ft.Text(
-          "Disclaimer: Technical charting & screening utility for educational study only. No buy/sell advice or investment recommendations.",
-          size=11,
-          color="#475569",
-      ),
-  )
+    def update_export_btn():
+        cnt = len(shortlisted_charts)
+        export_btn.text = f"EXPORT SHORTLISTED PDF ({cnt} SELECTED)"
+        export_btn.disabled = cnt == 0
+        page.update()
 
-  page.add(
-      ft.Container(height=18),
-      ft.Text("NSE Trending Screener", size=22, weight=ft.FontWeight.BOLD),
-      disclaimer_banner,
-      ft.Row([dd_watch]),
-      ft.Row([tf_start, tf_limit], wrap=True),
-      ft.Row([btn_next, btn_reset], wrap=True),
-      ft.ExpansionTile(
-          title=ft.Text("Multi-Timeframe RSI"),
-          controls=[
-              ft.Row([cb_rsi_1d, tf_rsi_1d], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-              ft.Row([cb_rsi_1w, tf_rsi_1w], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-              ft.Row([cb_rsi_1m, tf_rsi_1m], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-              ft.Row([cb_rsi_1h, tf_rsi_1h], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-          ],
-      ),
-      ft.ExpansionTile(
-          title=ft.Text("Trend (EMA / SMA / MACD / ADX)"),
-          controls=[
-              ft.Row([cb_ema, tf_ef, tf_es], wrap=True),
-              ft.Row([cb_sma, tf_sf, tf_ss], wrap=True),
-              ft.Row([cb_macd, cb_adx, tf_adx], wrap=True),
-          ],
-      ),
-      ft.ExpansionTile(
-          title=ft.Text("Volume & Breakout Multiplier"),
-          controls=[
-              ft.Row([cb_vol, tf_vol], wrap=True),
-              ft.Row([cb_brk, tf_brk_m, tf_brk_d], wrap=True),
-          ],
-      ),
-      ft.ExpansionTile(
-          title=ft.Text("Vertical Charts, S/R & Trendlines"),
-          controls=[
-              ft.Row([cb_1h, cb_1d, cb_1w, cb_1m], wrap=True),
-              ft.Row([cb_sr, cb_trend, cb_save_png], wrap=True),
-              tf_1h_bars,
-          ],
-      ),
-      btn_scan,
-      pbar,
-      status_txt,
-      addon_bar,
-      action_status_txt,
-      gallery_container,
-      results_col,
-      ft.Divider(),
-      ft.Text(
-          "Educational Use Only • Technical Charting Utility • Not SEBI-Registered Advice",
-          size=10.5,
-          color="#64748b",
-      ),
-  )
+    def show_current_chart():
+        idx = current_index[0]
+        if idx < len(all_screened_charts):
+            item = all_screened_charts[idx]
+            chart_image.src = item["path"]
+            chart_image.visible = True
+            empty_msg.visible = False
+            action_row.visible = True
+            counter_label.value = f"{item['ticker']} ({idx + 1}/{len(all_screened_charts)}) • {len(shortlisted_charts)} Shortlisted"
+        else:
+            chart_image.visible = False
+            empty_msg.value = (
+                "All screened charts reviewed! Tap Export below."
+                if all_screened_charts else "No stocks matched your filters."
+            )
+            empty_msg.visible = True
+            action_row.visible = False
+            counter_label.value = f"Finished • {len(shortlisted_charts)} Shortlisted"
+        page.update()
+
+    def do_shortlist(e=None):
+        idx = current_index[0]
+        if idx < len(all_screened_charts):
+            path = all_screened_charts[idx]["path"]
+            if path not in shortlisted_charts:
+                shortlisted_charts.append(path)
+            current_index[0] += 1
+            update_export_btn()
+            show_current_chart()
+
+    def do_discard(e=None):
+        if current_index[0] < len(all_screened_charts):
+            current_index[0] += 1
+            show_current_chart()
+
+    def on_swipe_end(e: ft.DragEndEvent):
+        if e.primary_velocity is None:
+            return
+        if e.primary_velocity > 250:
+            do_shortlist()
+        elif e.primary_velocity < -250:
+            do_discard()
+
+    swipe_container = ft.GestureDetector(
+        on_horizontal_drag_end=on_swipe_end,
+        content=ft.Container(
+            alignment=ft.alignment.center,
+            content=ft.Column([chart_image, empty_msg], horizontal_alignment=ft.CrossAxisAlignment.CENTER),
+        ),
+    )
+
+    def export_shortlisted_pdf(e):
+        if not shortlisted_charts:
+            page.snack_bar = ft.SnackBar(ft.Text("No charts shortlisted! Swipe right to select stocks first."))
+            page.snack_bar.open = True
+            page.update()
+            return
+
+        # STRICTLY compiles ONLY shortlisted_charts
+        imgs = []
+        for path in shortlisted_charts:
+            if os.path.exists(path):
+                imgs.append(Image.open(path).convert("RGB"))
+
+        if imgs:
+            ts = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S")
+            pdf_path = os.path.join(OUTPUT_DIR, f"Shortlisted_NSE_Charts_{ts}.pdf")
+            imgs[0].save(pdf_path, save_all=True, append_images=imgs[1:])
+            page.snack_bar = ft.SnackBar(ft.Text(f"Saved {len(imgs)} shortlisted charts to:\n{pdf_path}"))
+            page.snack_bar.open = True
+            page.update()
+
+    # --- Background Scanner Thread ---
+    def run_scan_worker():
+        stop_flag[0] = False
+        all_screened_charts.clear()
+        shortlisted_charts.clear()
+        current_index[0] = 0
+        update_export_btn()
+
+        raw_custom = custom_tickers_input.value.strip()
+        if raw_custom:
+            watchlist = [
+                (t.strip().upper() if t.strip().upper().endswith(".NS") else f"{t.strip().upper()}.NS")
+                for t in raw_custom.split(",") if t.strip()
+            ]
+        else:
+            watchlist = NIFTY_50
+
+        is_pro = mode_tabs.selected_index == 1
+        dpi_val = int(dpi_dropdown.value)
+
+        progress_bar.visible = True
+        scan_btn.disabled = True
+        stop_btn.visible = True
+        page.update()
+
+        for i, sym in enumerate(watchlist):
+            if stop_flag[0]:
+                status_label.value = "Scan stopped by user."
+                break
+
+            status_label.value = f"Scanning {sym} ({i + 1}/{len(watchlist)})..."
+            page.update()
+
+            try:
+                df_1d = compute_indicators(yf.download(sym, period="1y", interval="1d", progress=False))
+                if df_1d is None or len(df_1d) < 60:
+                    continue
+
+                df_1h = compute_indicators(yf.download(sym, period="1mo", interval="1h", progress=False))
+                df_1w = compute_indicators(yf.download(sym, period="2y", interval="1wk", progress=False))
+                df_1m = compute_indicators(yf.download(sym, period="5y", interval="1mo", progress=False))
+
+                matched, tag = evaluate_stock(
+                    df_1h, df_1d, df_1w, df_1m,
+                    preset_cfg=preset_config,
+                    match_mode=match_mode_radio.value,
+                    pro_cfg=pro_config,
+                    pro_price_cfg=pro_price_rules,
+                    is_pro_mode=is_pro,
+                )
+
+                if matched:
+                    path = render_stacked_chart(sym, df_1h, df_1d, df_1w, df_1m, tag, dpi=dpi_val)
+                    all_screened_charts.append({"ticker": sym, "path": path, "reason": tag})
+
+                time.sleep(0.15)
+            except Exception as ex:
+                print(f"Skipped {sym}: {ex}")
+
+        progress_bar.visible = False
+        scan_btn.disabled = False
+        stop_btn.visible = False
+        status_label.value = f"Done! {len(all_screened_charts)} stocks matched."
+        show_current_chart()
+
+    def start_scan(e):
+        threading.Thread(target=run_scan_worker, daemon=True).start()
+
+    def stop_scan(e):
+        stop_flag[0] = True
+
+    scan_btn = ft.ElevatedButton("🚀 RUN SCAN", on_click=start_scan, bgcolor="#0284C7", color="white", height=44)
+    stop_btn = ft.ElevatedButton("⏹ STOP", on_click=stop_scan, bgcolor="#DC2626", color="white", height=44, visible=False)
+
+    action_row = ft.Row(
+        visible=False,
+        alignment=ft.MainAxisAlignment.SPACE_EVENLY,
+        controls=[
+            ft.ElevatedButton("❌ Discard", on_click=do_discard, bgcolor="#EF4444", color="white", width=140),
+            ft.ElevatedButton("⭐ Shortlist", on_click=do_shortlist, bgcolor="#10B981", color="white", width=140),
+        ],
+    )
+
+    export_btn = ft.FilledButton(
+        text="EXPORT SHORTLISTED PDF (0 SELECTED)",
+        disabled=True,
+        on_click=export_shortlisted_pdf,
+        style=ft.ButtonStyle(bgcolor="#06B6D4", color="white"),
+        height=48,
+    )
+
+    disclaimer = ft.Text(
+        "Disclaimer: Technical charting & screening utility for educational purposes only. Not SEBI-registered investment advice.",
+        size=10,
+        color="#64748B",
+        text_align=ft.TextAlign.CENTER,
+    )
+
+    page.add(
+        ft.Row([
+            ft.Icon(ft.Icons.TRENDING_UP, color="#10B981", size=26),
+            ft.Text("NSE Trending Screener", size=20, weight=ft.FontWeight.BOLD),
+        ], alignment=ft.MainAxisAlignment.CENTER),
+        mode_tabs,
+        ft.Row([dpi_dropdown, scan_btn, stop_btn], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+        custom_tickers_input,
+        presets_panel,
+        pro_panel,
+        progress_bar,
+        status_label,
+        ft.Divider(color="#1E293B"),
+        ft.Column([
+            counter_label,
+            swipe_container,
+            action_row,
+            ft.Container(height=6),
+            export_btn,
+            ft.Container(height=8),
+            disclaimer,
+        ], horizontal_alignment=ft.CrossAxisAlignment.CENTER),
+    )
 
 
-ft.run(main)
+if __name__ == "__main__":
+    ft.app(target=main)
