@@ -72,7 +72,6 @@ def fetch_watchlist(index_name):
     safe_file = index_name.replace(" ", "_").replace("/", "_") + ".csv"
     cache_path = os.path.join(CACHE_DIR, safe_file)
 
-    # Use cached file if less than 7 days old
     use_cache = (
         os.path.exists(cache_path)
         and (time.time() - os.path.getmtime(cache_path)) < 7 * 86400
@@ -111,7 +110,6 @@ def fetch_watchlist(index_name):
         df = pd.read_csv(io.StringIO(csv_text))
         df.columns = [c.strip() for c in df.columns]
 
-        # Filter to EQ series only for ALL NSE Stocks
         if "SERIES" in df.columns:
             df = df[df["SERIES"].astype(str).str.strip().str.upper() == "EQ"]
 
@@ -145,7 +143,7 @@ def clean_yf_df(df):
 
 def compute_indicators(df):
     df = clean_yf_df(df)
-    if df is None or len(df) < 25:
+    if df is None or len(df) < 15:
         return None
 
     df = df.copy()
@@ -400,47 +398,100 @@ def evaluate_stock(df_1h, df_1d, df_1w, df_1m, preset_cfg, match_mode, pro_cfg, 
 
 
 # ==========================================
-# 4. 4-TIMEFRAME STACKED CHART RENDERER (PILLOW)
+# 4. 4-TIMEFRAME STACKED CHART RENDERER (DARK & LIGHT)
 # ==========================================
-def render_stacked_chart(ticker, df_1h, df_1d, df_1w, df_1m, reason_tag, dpi=100):
+CHART_PALETTES = {
+    "Dark": {
+        "bg": "#0B0F19",
+        "panel": "#0F172A",
+        "border": "#1E293B",
+        "grid": "#1E293B",
+        "header": "#38BDF8",
+        "text": "#E2E8F0",
+        "axis": "#94A3B8",
+        "muted": "#64748B",
+        "up": "#10B981",
+        "down": "#EF4444",
+        "ema22": "#F59E0B",
+        "ema50": "#3B82F6",
+        "ema200": "#A855F7",
+        "vwap": "#06B6D4",
+    },
+    "Light": {
+        "bg": "#F8FAFC",
+        "panel": "#FFFFFF",
+        "border": "#CBD5E1",
+        "grid": "#E2E8F0",
+        "header": "#0369A1",
+        "text": "#0F172A",
+        "axis": "#475569",
+        "muted": "#64748B",
+        "up": "#16A34A",
+        "down": "#DC2626",
+        "ema22": "#D97706",
+        "ema50": "#2563EB",
+        "ema200": "#9333EA",
+        "vwap": "#0891B2",
+    },
+}
+
+
+def render_stacked_chart(ticker, df_1h, df_1d, df_1w, df_1m, reason_tag, dpi=100, theme="Dark"):
+    pal = CHART_PALETTES.get(theme, CHART_PALETTES["Dark"])
     scale = 1.5 if dpi >= 150 else 1.0
-    W, H = int(900 * scale), int(1300 * scale)
-    img = Image.new("RGB", (W, H), "#0B0F19")
+    W, H = int(960 * scale), int(1420 * scale)
+    img = Image.new("RGB", (W, H), pal["bg"])
     draw = ImageDraw.Draw(img)
     font = ImageFont.load_default()
 
     cmp_price = df_1d["Close"].iloc[-1]
     header_text = f"{ticker}  |  CMP: Rs.{cmp_price:,.2f}  |  {reason_tag}"
-    draw.text((int(20 * scale), int(14 * scale)), header_text, fill="#38BDF8", font=font)
+    draw.text((int(20 * scale), int(12 * scale)), header_text, fill=pal["header"], font=font)
+    draw.text(
+        (int(20 * scale), int(28 * scale)),
+        "Legend: EMA22 (Amber) | EMA50 (Blue) | EMA200 (Purple) | 1H VWAP (Cyan)",
+        fill=pal["axis"],
+        font=font,
+    )
 
+    # (Title, DataFrame, is_hourly, max_bars, date_format)
     panels = [
-        ("1H (Hourly) - VWAP & EMA 22", df_1h, True),
-        ("1D (Daily) - EMA 22 / 50 / 200", df_1d, False),
-        ("1W (Weekly) - Swing Trend", df_1w, False),
-        ("1M (Monthly) - Long-Term Structure", df_1m, False),
+        ("1H (Hourly) - Recent Intraday", df_1h, True, 140, "%d %b"),
+        ("1D (Daily) - 2 Year Period", df_1d, False, 504, "%b %y"),
+        ("1W (Weekly) - 5 Year Period", df_1w, False, 260, "%b %y"),
+        ("1M (Monthly) - Long-Term (up to 15Y)", df_1m, False, 180, "%Y"),
     ]
 
-    top_offset = int(45 * scale)
-    panel_h = int((H - top_offset - int(20 * scale)) / 4)
+    top_offset = int(50 * scale)
+    panel_h = int((H - top_offset - int(16 * scale)) / 4)
     margin_x = int(20 * scale)
-    right_pad = int(75 * scale)
+    right_pad = int(78 * scale)
     plot_w = W - margin_x - right_pad
 
-    for idx, (title, df, is_hourly) in enumerate(panels):
+    for idx, (title, df, is_hourly, max_bars, date_fmt) in enumerate(panels):
         y0 = top_offset + idx * panel_h
         y1 = y0 + panel_h - int(12 * scale)
-        chart_y0 = y0 + int(26 * scale)
-        chart_y1 = y1 - int(10 * scale)
+        chart_y0 = y0 + int(24 * scale)
+        chart_y1 = y1 - int(20 * scale)
 
-        draw.rectangle([margin_x, y0, W - margin_x, y1], fill="#0F172A", outline="#1E293B")
+        draw.rectangle([margin_x, y0, W - margin_x, y1], fill=pal["panel"], outline=pal["border"])
 
         if df is None or len(df) < 5:
-            draw.text((margin_x + 15, y0 + 8), f"{title} | No Data", fill="#64748B", font=font)
+            draw.text((margin_x + 15, y0 + 8), f"{title} | No Data", fill=pal["muted"], font=font)
             continue
 
-        df_p = df.tail(45).reset_index(drop=True)
+        df_slice = df.tail(max_bars)
+        dates = df_slice.index
+        df_p = df_slice.reset_index(drop=True)
+        n = len(df_p)
+
         rsi_val = df_p["RSI14"].iloc[-1] if "RSI14" in df_p and pd.notna(df_p["RSI14"].iloc[-1]) else 0.0
-        draw.text((margin_x + 10, y0 + 6), f"{title}  |  RSI(14): {rsi_val:.1f}", fill="#E2E8F0", font=font)
+        draw.text(
+            (margin_x + 10, y0 + 6),
+            f"{title} ({n} bars)  |  RSI(14): {rsi_val:.1f}",
+            fill=pal["text"],
+            font=font,
+        )
 
         p_min = float(df_p["Low"].min())
         p_max = float(df_p["High"].max())
@@ -454,30 +505,48 @@ def render_stacked_chart(ticker, df_1h, df_1d, df_1w, df_1m, reason_tag, dpi=100
             ratio = (price - p_min) / (p_max - p_min)
             return int(chart_y1 - ratio * (chart_y1 - chart_y0))
 
+        # Horizontal price gridlines
         for g in range(4):
             gy = int(chart_y0 + g * (chart_y1 - chart_y0) / 3)
             g_price = p_max - g * (p_max - p_min) / 3
-            draw.line([(margin_x, gy), (W - right_pad, gy)], fill="#1E293B", width=1)
-            draw.text((W - right_pad + 6, gy - 5), f"{g_price:.1f}", fill="#94A3B8", font=font)
+            draw.line([(margin_x, gy), (W - right_pad, gy)], fill=pal["grid"], width=1)
+            draw.text((W - right_pad + 6, gy - 5), f"{g_price:.1f}", fill=pal["axis"], font=font)
 
-        n = len(df_p)
         step_x = plot_w / max(n, 1)
-        candle_w = max(int(step_x * 0.6), 2)
+        candle_w = max(int(step_x * 0.65), 1)
 
+        # X-axis date ticks (5 evenly spaced dates)
+        tick_count = min(5, n)
+        if tick_count > 1:
+            for t in range(tick_count):
+                bar_i = int(t * (n - 1) / (tick_count - 1))
+                tx = int(margin_x + (bar_i + 0.5) * step_x)
+                draw.line([(tx, chart_y0), (tx, chart_y1)], fill=pal["grid"], width=1)
+                try:
+                    lbl = dates[bar_i].strftime(date_fmt)
+                except Exception:
+                    lbl = ""
+                draw.text((max(margin_x + 2, tx - int(14 * scale)), chart_y1 + int(4 * scale)), lbl, fill=pal["axis"], font=font)
+
+        # Candlesticks
         for i, row in df_p.iterrows():
             cx = int(margin_x + (i + 0.5) * step_x)
             y_open = price_to_y(row["Open"])
             y_close = price_to_y(row["Close"])
             y_high = price_to_y(row["High"])
             y_low = price_to_y(row["Low"])
-            color = "#10B981" if row["Close"] >= row["Open"] else "#EF4444"
+            color = pal["up"] if row["Close"] >= row["Open"] else pal["down"]
 
             draw.line([(cx, y_high), (cx, y_low)], fill=color, width=1)
             top_b, bot_b = min(y_open, y_close), max(y_open, y_close)
             if bot_b == top_b:
                 bot_b += 1
-            draw.rectangle([cx - candle_w // 2, top_b, cx + candle_w // 2, bot_b], fill=color)
+            if candle_w <= 1:
+                draw.line([(cx, top_b), (cx, bot_b)], fill=color, width=1)
+            else:
+                draw.rectangle([cx - candle_w // 2, top_b, cx + candle_w // 2, bot_b], fill=color)
 
+        # Moving Averages / VWAP
         def draw_series(col_name, color):
             if col_name not in df_p:
                 return
@@ -486,17 +555,17 @@ def render_stacked_chart(ticker, df_1h, df_1d, df_1w, df_1m, reason_tag, dpi=100
                 if pd.notna(val) and p_min <= val <= p_max:
                     pts.append((int(margin_x + (i + 0.5) * step_x), price_to_y(val)))
             if len(pts) > 1:
-                draw.line(pts, fill=color, width=max(int(1.5 * scale), 1))
+                draw.line(pts, fill=color, width=max(int(1.4 * scale), 1))
 
-        draw_series("EMA22", "#F59E0B")
-        draw_series("EMA50", "#3B82F6")
+        draw_series("EMA22", pal["ema22"])
+        draw_series("EMA50", pal["ema50"])
         if not is_hourly:
-            draw_series("EMA200", "#A855F7")
+            draw_series("EMA200", pal["ema200"])
         else:
-            draw_series("VWAP", "#06B6D4")
+            draw_series("VWAP", pal["vwap"])
 
     safe_name = ticker.replace(".", "_").replace("&", "_")
-    chart_path = os.path.join(OUTPUT_DIR, f"{safe_name}_stacked.png")
+    chart_path = os.path.join(OUTPUT_DIR, f"{safe_name}_{theme.lower()}_stacked.png")
     img.save(chart_path)
     gc.collect()
     return chart_path
@@ -710,12 +779,23 @@ def main(page: ft.Page):
             ], spacing=4),
         )
 
-    # --- Watchlist & Pagination Controls ---
+    # --- Watchlist, Chart Theme & Pagination Controls ---
     watchlist_dropdown = ft.Dropdown(
         label="Watchlist / Index",
         value="NIFTY 500",
         options=[ft.dropdown.Option(k) for k in INDEX_URLS.keys()],
-        width=210,
+        expand=True,
+        text_size=12,
+    )
+
+    chart_theme_dropdown = ft.Dropdown(
+        label="Chart Theme",
+        value="Dark",
+        options=[
+            ft.dropdown.Option("Dark", "Dark (Night)"),
+            ft.dropdown.Option("Light", "Light (Day)"),
+        ],
+        width=155,
         text_size=12,
     )
 
@@ -726,7 +806,7 @@ def main(page: ft.Page):
             ft.dropdown.Option("100", "Fast (100)"),
             ft.dropdown.Option("150", "HD (150)"),
         ],
-        width=125,
+        width=135,
         text_size=12,
     )
 
@@ -836,7 +916,7 @@ def main(page: ft.Page):
     progress_bar = ft.ProgressBar(width=360, color="#06B6D4", visible=False)
     status_label = ft.Text("Ready to scan.", color="#94A3B8", size=12)
     counter_label = ft.Text("Stock 0 of 0 • 0 Shortlisted", color="#E2E8F0", weight=ft.FontWeight.BOLD)
-    chart_image = ft.Image(src="", height=460, visible=False)
+    chart_holder = ft.Container()
     empty_msg = ft.Text("Run a scan to generate swipeable 4-timeframe charts.", color="#64748B")
 
     def update_export_btn():
@@ -849,13 +929,12 @@ def main(page: ft.Page):
         idx = current_index[0]
         if idx < len(all_screened_charts):
             item = all_screened_charts[idx]
-            chart_image.src = item["path"]
-            chart_image.visible = True
+            chart_holder.content = ft.Image(item["path"], height=480, fit=ft.BoxFit.CONTAIN)
             empty_msg.visible = False
             action_row.visible = True
             counter_label.value = f"{item['ticker']} ({idx + 1}/{len(all_screened_charts)}) • {len(shortlisted_charts)} Shortlisted"
         else:
-            chart_image.visible = False
+            chart_holder.content = None
             empty_msg.value = (
                 "All screened charts reviewed! Tap Export below."
                 if all_screened_charts else "No stocks matched your filters in this batch."
@@ -892,7 +971,7 @@ def main(page: ft.Page):
         on_horizontal_drag_end=on_swipe_end,
         content=ft.Container(
             alignment=ft.Alignment.CENTER,
-            content=ft.Column([chart_image, empty_msg], horizontal_alignment=ft.CrossAxisAlignment.CENTER),
+            content=ft.Column([chart_holder, empty_msg], horizontal_alignment=ft.CrossAxisAlignment.CENTER),
         ),
     )
 
@@ -968,6 +1047,7 @@ def main(page: ft.Page):
 
         is_pro = is_pro_mode[0]
         dpi_val = int(dpi_dropdown.value)
+        selected_theme = chart_theme_dropdown.value
 
         for i, sym in enumerate(watchlist):
             if stop_flag[0]:
@@ -978,7 +1058,7 @@ def main(page: ft.Page):
             page.update()
 
             try:
-                df_1d = compute_indicators(yf.download(sym, period="1y", interval="1d", progress=False))
+                df_1d = compute_indicators(yf.download(sym, period="2y", interval="1d", progress=False))
                 if df_1d is None or len(df_1d) < 60:
                     continue
 
@@ -994,13 +1074,13 @@ def main(page: ft.Page):
                     if not matched:
                         time.sleep(0.1)
                         continue
-                    df_1h = compute_indicators(yf.download(sym, period="1mo", interval="1h", progress=False))
-                    df_1w = compute_indicators(yf.download(sym, period="2y", interval="1wk", progress=False))
-                    df_1m = compute_indicators(yf.download(sym, period="5y", interval="1mo", progress=False))
+                    df_1h = compute_indicators(yf.download(sym, period="60d", interval="1h", progress=False))
+                    df_1w = compute_indicators(yf.download(sym, period="5y", interval="1wk", progress=False))
+                    df_1m = compute_indicators(yf.download(sym, period="max", interval="1mo", progress=False))
                 else:
-                    df_1h = compute_indicators(yf.download(sym, period="1mo", interval="1h", progress=False))
-                    df_1w = compute_indicators(yf.download(sym, period="2y", interval="1wk", progress=False))
-                    df_1m = compute_indicators(yf.download(sym, period="5y", interval="1mo", progress=False))
+                    df_1h = compute_indicators(yf.download(sym, period="60d", interval="1h", progress=False))
+                    df_1w = compute_indicators(yf.download(sym, period="5y", interval="1wk", progress=False))
+                    df_1m = compute_indicators(yf.download(sym, period="max", interval="1mo", progress=False))
                     matched, tag = evaluate_stock(
                         df_1h, df_1d, df_1w, df_1m,
                         preset_cfg=preset_config,
@@ -1011,7 +1091,9 @@ def main(page: ft.Page):
                     )
 
                 if matched:
-                    path = render_stacked_chart(sym, df_1h, df_1d, df_1w, df_1m, tag, dpi=dpi_val)
+                    path = render_stacked_chart(
+                        sym, df_1h, df_1d, df_1w, df_1m, tag, dpi=dpi_val, theme=selected_theme
+                    )
                     all_screened_charts.append({"ticker": sym, "path": path, "reason": tag})
 
                 time.sleep(0.15)
@@ -1059,12 +1141,14 @@ def main(page: ft.Page):
     )
 
     page.add(
+        ft.Container(height=12),
         ft.Row([
             ft.Icon(ft.Icons.TRENDING_UP, color="#10B981", size=26),
             ft.Text("NSE Trending Screener", size=20, weight=ft.FontWeight.BOLD),
         ], alignment=ft.MainAxisAlignment.CENTER),
         mode_row,
-        ft.Row([watchlist_dropdown, dpi_dropdown], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+        ft.Row([watchlist_dropdown]),
+        ft.Row([chart_theme_dropdown, dpi_dropdown], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
         ft.Row([start_idx_input, batch_size_input, next_batch_btn], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
         ft.Row([scan_btn, stop_btn], spacing=8),
         custom_tickers_input,
