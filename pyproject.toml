@@ -8,7 +8,6 @@ dependencies = [
     "flet",
     "yfinance",
     "pandas",
-    "matplotlib",
     "Pillow",
 ]
 
