@@ -1,27 +1,45 @@
-name: Build Android APK
+name: Build NSE Screener APK
 
 on:
-  workflow_dispatch:
   push:
-    branches: [ main ]
+    branches: [ "main" ]
+  workflow_dispatch:
 
 jobs:
-  build:
+  build-apk:
     runs-on: ubuntu-latest
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - uses: subosito/flutter-action@v2
+
+      - name: Set up Java (JDK 17)
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
         with:
           channel: "stable"
+          cache: true
+
       - name: Install Flet
-        run: pip install "flet[all]"
+        run: |
+          python -m pip install --upgrade pip
+          pip install flet
+
       - name: Build Android APK
-        run: flet build apk
+        run: flet build apk --yes
+
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: NSE-Trending-Screener-APK
-          path: build/apk/*.apk
+          name: nse-trending-screener-apk
+          path: build/apk/app-release.apk
