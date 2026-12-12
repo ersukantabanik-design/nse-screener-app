@@ -6,10 +6,7 @@ import threading
 import pandas as pd
 import yfinance as yf
 import flet as ft
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 
 # ==========================================
 # 1. STORAGE & WATCHLIST CONFIGURATION
@@ -332,56 +329,108 @@ def evaluate_stock(df_1h, df_1d, df_1w, df_1m, preset_cfg, match_mode, pro_cfg, 
 # 4. 4-TIMEFRAME STACKED CHART RENDERER
 # ==========================================
 def render_stacked_chart(ticker, df_1h, df_1d, df_1w, df_1m, reason_tag, dpi=100):
-    fig, axes = plt.subplots(4, 1, figsize=(9, 13), dpi=dpi)
-    fig.patch.set_facecolor("#0B0F19")
-
-    panels = [
-        ("1H (Hourly) • VWAP & EMA 22", df_1h, axes[0], True),
-        ("1D (Daily) • EMA 22 / 50 / 200", df_1d, axes[1], False),
-        ("1W (Weekly) • Swing Trend", df_1w, axes[2], False),
-        ("1M (Monthly) • Long-Term Structure", df_1m, axes[3], False),
-    ]
-
-    for title, df, ax, is_hourly in panels:
-        ax.set_facecolor("#0F172A")
-        if df is None or len(df) < 5:
-            ax.text(0.5, 0.5, f"No Data ({title})", color="#64748B", ha="center", va="center")
-            continue
-
-        df_p = df.tail(45)
-        x = range(len(df_p))
-
-        for i, (_, row) in enumerate(df_p.iterrows()):
-            color = "#10B981" if row["Close"] >= row["Open"] else "#EF4444"
-            ax.plot([i, i], [row["Low"], row["High"]], color=color, linewidth=1.1)
-            body_h = abs(row["Close"] - row["Open"])
-            ax.bar(i, max(body_h, 0.01), bottom=min(row["Open"], row["Close"]),
-                   color=color, width=0.6, align="center")
-
-        if "EMA22" in df_p:
-            ax.plot(x, df_p["EMA22"], color="#F59E0B", linewidth=1.0, label="EMA22")
-        if "EMA50" in df_p:
-            ax.plot(x, df_p["EMA50"], color="#3B82F6", linewidth=1.0, label="EMA50")
-        if not is_hourly and "EMA200" in df_p:
-            ax.plot(x, df_p["EMA200"], color="#A855F7", linewidth=1.0, label="EMA200")
-        if is_hourly and "VWAP" in df_p:
-            ax.plot(x, df_p["VWAP"], color="#06B6D4", linewidth=1.2, label="VWAP")
-
-        rsi_val = df_p["RSI14"].iloc[-1] if "RSI14" in df_p else 0.0
-        ax.set_title(f"{title}  |  RSI(14): {rsi_val:.1f}", color="#E2E8F0", fontsize=9.5, loc="left")
-        ax.tick_params(colors="#94A3B8", labelsize=7.5)
-        ax.grid(True, color="#1E293B", linestyle="--", linewidth=0.5)
+    scale = 1.5 if dpi >= 150 else 1.0
+    W, H = int(900 * scale), int(1300 * scale)
+    img = Image.new("RGB", (W, H), "#0B0F19")
+    draw = ImageDraw.Draw(img)
+    font = ImageFont.load_default()
 
     cmp_price = df_1d["Close"].iloc[-1]
-    plt.suptitle(f"{ticker}  |  CMP: Rs.{cmp_price:,.2f}  |  {reason_tag}",
-                 color="#38BDF8", fontsize=12, fontweight="bold")
-    plt.tight_layout(rect=[0, 0, 1, 0.97])
+    header_text = f"{ticker}  |  CMP: Rs.{cmp_price:,.2f}  |  {reason_tag}"
+    draw.text((int(20 * scale), int(14 * scale)), header_text, fill="#38BDF8", font=font)
+
+    panels = [
+        ("1H (Hourly) - VWAP & EMA 22", df_1h, True),
+        ("1D (Daily) - EMA 22 / 50 / 200", df_1d, False),
+        ("1W (Weekly) - Swing Trend", df_1w, False),
+        ("1M (Monthly) - Long-Term Structure", df_1m, False),
+    ]
+
+    top_offset = int(45 * scale)
+    panel_h = int((H - top_offset - int(20 * scale)) / 4)
+    margin_x = int(20 * scale)
+    right_pad = int(75 * scale)
+    plot_w = W - margin_x - right_pad
+
+    for idx, (title, df, is_hourly) in enumerate(panels):
+        y0 = top_offset + idx * panel_h
+        y1 = y0 + panel_h - int(12 * scale)
+        chart_y0 = y0 + int(26 * scale)
+        chart_y1 = y1 - int(10 * scale)
+
+        # Panel background & border
+        draw.rectangle([margin_x, y0, W - margin_x, y1], fill="#0F172A", outline="#1E293B")
+
+        if df is None or len(df) < 5:
+            draw.text((margin_x + 15, y0 + 8), f"{title} | No Data", fill="#64748B", font=font)
+            continue
+
+        df_p = df.tail(45).reset_index(drop=True)
+        rsi_val = df_p["RSI14"].iloc[-1] if "RSI14" in df_p and pd.notna(df_p["RSI14"].iloc[-1]) else 0.0
+        draw.text((margin_x + 10, y0 + 6), f"{title}  |  RSI(14): {rsi_val:.1f}", fill="#E2E8F0", font=font)
+
+        # Price bounds for Y-axis scaling
+        p_min = float(df_p["Low"].min())
+        p_max = float(df_p["High"].max())
+        if p_max <= p_min:
+            p_max = p_min + 1.0
+        pad = (p_max - p_min) * 0.06
+        p_min -= pad
+        p_max += pad
+
+        def price_to_y(price):
+            ratio = (price - p_min) / (p_max - p_min)
+            return int(chart_y1 - ratio * (chart_y1 - chart_y0))
+
+        # Horizontal gridlines & right-axis price labels
+        for g in range(4):
+            gy = int(chart_y0 + g * (chart_y1 - chart_y0) / 3)
+            g_price = p_max - g * (p_max - p_min) / 3
+            draw.line([(margin_x, gy), (W - right_pad, gy)], fill="#1E293B", width=1)
+            draw.text((W - right_pad + 6, gy - 5), f"{g_price:.1f}", fill="#94A3B8", font=font)
+
+        # Draw Candlesticks
+        n = len(df_p)
+        step_x = plot_w / max(n, 1)
+        candle_w = max(int(step_x * 0.6), 2)
+
+        for i, row in df_p.iterrows():
+            cx = int(margin_x + (i + 0.5) * step_x)
+            y_open = price_to_y(row["Open"])
+            y_close = price_to_y(row["Close"])
+            y_high = price_to_y(row["High"])
+            y_low = price_to_y(row["Low"])
+            color = "#10B981" if row["Close"] >= row["Open"] else "#EF4444"
+
+            # Wick
+            draw.line([(cx, y_high), (cx, y_low)], fill=color, width=1)
+            # Body
+            top_b, bot_b = min(y_open, y_close), max(y_open, y_close)
+            if bot_b == top_b:
+                bot_b += 1
+            draw.rectangle([cx - candle_w // 2, top_b, cx + candle_w // 2, bot_b], fill=color)
+
+        # Overlay Lines (EMA22, EMA50, EMA200, VWAP)
+        def draw_series(col_name, color):
+            if col_name not in df_p:
+                return
+            pts = []
+            for i, val in enumerate(df_p[col_name]):
+                if pd.notna(val) and p_min <= val <= p_max:
+                    pts.append((int(margin_x + (i + 0.5) * step_x), price_to_y(val)))
+            if len(pts) > 1:
+                draw.line(pts, fill=color, width=max(int(1.5 * scale), 1))
+
+        draw_series("EMA22", "#F59E0B")
+        draw_series("EMA50", "#3B82F6")
+        if not is_hourly:
+            draw_series("EMA200", "#A855F7")
+        else:
+            draw_series("VWAP", "#06B6D4")
 
     safe_name = ticker.replace(".", "_").replace("&", "_")
     chart_path = os.path.join(OUTPUT_DIR, f"{safe_name}_stacked.png")
-    plt.savefig(chart_path, facecolor=fig.get_facecolor())
-    plt.clf()
-    plt.close("all")
+    img.save(chart_path)
     gc.collect()
     return chart_path
 
