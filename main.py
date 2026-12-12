@@ -619,10 +619,8 @@ def main(page: ft.Page):
                         value=rule_dict["period"],
                         options=[ft.dropdown.Option(k) for k in LOOKBACK_DAYS.keys()],
                         width=165,
-                        height=38,
                         text_size=12,
-                        content_padding=6,
-                        on_change=on_period,
+                        on_select=on_period,
                     ),
                     ft.TextField(
                         label="%",
@@ -654,7 +652,6 @@ def main(page: ft.Page):
             ft.dropdown.Option("150", "HD (150 DPI)"),
         ],
         width=160,
-        height=44,
         text_size=12,
     )
 
