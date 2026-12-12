@@ -326,7 +326,7 @@ def evaluate_stock(df_1h, df_1d, df_1w, df_1m, preset_cfg, match_mode, pro_cfg, 
 
 
 # ==========================================
-# 4. 4-TIMEFRAME STACKED CHART RENDERER
+# 4. 4-TIMEFRAME STACKED CHART RENDERER (PILLOW)
 # ==========================================
 def render_stacked_chart(ticker, df_1h, df_1d, df_1w, df_1m, reason_tag, dpi=100):
     scale = 1.5 if dpi >= 150 else 1.0
@@ -358,7 +358,6 @@ def render_stacked_chart(ticker, df_1h, df_1d, df_1w, df_1m, reason_tag, dpi=100
         chart_y0 = y0 + int(26 * scale)
         chart_y1 = y1 - int(10 * scale)
 
-        # Panel background & border
         draw.rectangle([margin_x, y0, W - margin_x, y1], fill="#0F172A", outline="#1E293B")
 
         if df is None or len(df) < 5:
@@ -369,7 +368,6 @@ def render_stacked_chart(ticker, df_1h, df_1d, df_1w, df_1m, reason_tag, dpi=100
         rsi_val = df_p["RSI14"].iloc[-1] if "RSI14" in df_p and pd.notna(df_p["RSI14"].iloc[-1]) else 0.0
         draw.text((margin_x + 10, y0 + 6), f"{title}  |  RSI(14): {rsi_val:.1f}", fill="#E2E8F0", font=font)
 
-        # Price bounds for Y-axis scaling
         p_min = float(df_p["Low"].min())
         p_max = float(df_p["High"].max())
         if p_max <= p_min:
@@ -382,14 +380,12 @@ def render_stacked_chart(ticker, df_1h, df_1d, df_1w, df_1m, reason_tag, dpi=100
             ratio = (price - p_min) / (p_max - p_min)
             return int(chart_y1 - ratio * (chart_y1 - chart_y0))
 
-        # Horizontal gridlines & right-axis price labels
         for g in range(4):
             gy = int(chart_y0 + g * (chart_y1 - chart_y0) / 3)
             g_price = p_max - g * (p_max - p_min) / 3
             draw.line([(margin_x, gy), (W - right_pad, gy)], fill="#1E293B", width=1)
             draw.text((W - right_pad + 6, gy - 5), f"{g_price:.1f}", fill="#94A3B8", font=font)
 
-        # Draw Candlesticks
         n = len(df_p)
         step_x = plot_w / max(n, 1)
         candle_w = max(int(step_x * 0.6), 2)
@@ -402,15 +398,12 @@ def render_stacked_chart(ticker, df_1h, df_1d, df_1w, df_1m, reason_tag, dpi=100
             y_low = price_to_y(row["Low"])
             color = "#10B981" if row["Close"] >= row["Open"] else "#EF4444"
 
-            # Wick
             draw.line([(cx, y_high), (cx, y_low)], fill=color, width=1)
-            # Body
             top_b, bot_b = min(y_open, y_close), max(y_open, y_close)
             if bot_b == top_b:
                 bot_b += 1
             draw.rectangle([cx - candle_w // 2, top_b, cx + candle_w // 2, bot_b], fill=color)
 
-        # Overlay Lines (EMA22, EMA50, EMA200, VWAP)
         def draw_series(col_name, color):
             if col_name not in df_p:
                 return
@@ -436,7 +429,7 @@ def render_stacked_chart(ticker, df_1h, df_1d, df_1w, df_1m, reason_tag, dpi=100
 
 
 # ==========================================
-# 5. FLET ANDROID UI APPLICATION
+# 5. FLET 1.0 ANDROID UI APPLICATION
 # ==========================================
 def main(page: ft.Page):
     page.title = "NSE Trending Screener"
@@ -450,6 +443,7 @@ def main(page: ft.Page):
     shortlisted_charts = []
     current_index = [0]
     stop_flag = [False]
+    is_pro_mode = [False]
 
     # Granular Beginner Presets Config
     preset_config = {
@@ -589,7 +583,7 @@ def main(page: ft.Page):
 
         return ft.Container(
             bgcolor="#111827",
-            border=ft.border.all(1, "#1E293B"),
+            border=ft.Border.all(1, "#1E293B"),
             border_radius=8,
             padding=8,
             content=ft.Column([
@@ -680,7 +674,7 @@ def main(page: ft.Page):
     pro_panel = ft.Container(
         visible=False,
         bgcolor="#111827",
-        border=ft.border.all(1, "#1E293B"),
+        border=ft.Border.all(1, "#1E293B"),
         border_radius=8,
         padding=10,
         content=ft.Column(
@@ -695,31 +689,42 @@ def main(page: ft.Page):
         ),
     )
 
-    def on_tab_change(e):
-        is_pro = mode_tabs.selected_index == 1
-        presets_panel.visible = not is_pro
-        pro_panel.visible = is_pro
+    def set_mode(pro_selected: bool):
+        is_pro_mode[0] = pro_selected
+        presets_panel.visible = not pro_selected
+        pro_panel.visible = pro_selected
+        beginner_mode_btn.bgcolor = "#1E293B" if pro_selected else "#0284C7"
+        pro_mode_btn.bgcolor = "#0284C7" if pro_selected else "#1E293B"
         page.update()
 
-    mode_tabs = ft.Tabs(
-        selected_index=0,
-        tabs=[
-            ft.Tab(text="BEGINNER PRESETS", icon=ft.Icons.LIGHTBULB_OUTLINE),
-            ft.Tab(text="PRO CUSTOM MODE", icon=ft.Icons.TUNE),
-        ],
-        on_change=on_tab_change,
+    beginner_mode_btn = ft.Button(
+        "BEGINNER PRESETS",
+        bgcolor="#0284C7",
+        color="white",
+        expand=True,
+        height=42,
+        on_click=lambda e: set_mode(False),
     )
+    pro_mode_btn = ft.Button(
+        "PRO CUSTOM MODE",
+        bgcolor="#1E293B",
+        color="white",
+        expand=True,
+        height=42,
+        on_click=lambda e: set_mode(True),
+    )
+    mode_row = ft.Row([beginner_mode_btn, pro_mode_btn], spacing=8)
 
     # --- Gallery & PDF Controls ---
     progress_bar = ft.ProgressBar(width=360, color="#06B6D4", visible=False)
     status_label = ft.Text("Ready to scan.", color="#94A3B8", size=12)
     counter_label = ft.Text("Stock 0 of 0 • 0 Shortlisted", color="#E2E8F0", weight=ft.FontWeight.BOLD)
-    chart_image = ft.Image(src="", fit=ft.ImageFit.CONTAIN, height=460, visible=False)
+    chart_image = ft.Image(height=460, visible=False)
     empty_msg = ft.Text("Run a scan to generate swipeable 4-timeframe charts.", color="#64748B")
 
     def update_export_btn():
         cnt = len(shortlisted_charts)
-        export_btn.text = f"EXPORT SHORTLISTED PDF ({cnt} SELECTED)"
+        export_btn.content = f"EXPORT SHORTLISTED PDF ({cnt} SELECTED)"
         export_btn.disabled = cnt == 0
         page.update()
 
@@ -769,16 +774,22 @@ def main(page: ft.Page):
     swipe_container = ft.GestureDetector(
         on_horizontal_drag_end=on_swipe_end,
         content=ft.Container(
-            alignment=ft.alignment.center,
+            alignment=ft.Alignment.CENTER,
             content=ft.Column([chart_image, empty_msg], horizontal_alignment=ft.CrossAxisAlignment.CENTER),
         ),
     )
 
+    def notify(msg: str):
+        status_label.value = msg
+        try:
+            page.open(ft.SnackBar(ft.Text(msg)))
+        except Exception:
+            pass
+        page.update()
+
     def export_shortlisted_pdf(e):
         if not shortlisted_charts:
-            page.snack_bar = ft.SnackBar(ft.Text("No charts shortlisted! Swipe right to select stocks first."))
-            page.snack_bar.open = True
-            page.update()
+            notify("No charts shortlisted! Swipe right to select stocks first.")
             return
 
         # STRICTLY compiles ONLY shortlisted_charts
@@ -791,9 +802,7 @@ def main(page: ft.Page):
             ts = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S")
             pdf_path = os.path.join(OUTPUT_DIR, f"Shortlisted_NSE_Charts_{ts}.pdf")
             imgs[0].save(pdf_path, save_all=True, append_images=imgs[1:])
-            page.snack_bar = ft.SnackBar(ft.Text(f"Saved {len(imgs)} shortlisted charts to:\n{pdf_path}"))
-            page.snack_bar.open = True
-            page.update()
+            notify(f"Saved {len(imgs)} shortlisted charts to: {pdf_path}")
 
     # --- Background Scanner Thread ---
     def run_scan_worker():
@@ -812,7 +821,7 @@ def main(page: ft.Page):
         else:
             watchlist = NIFTY_50
 
-        is_pro = mode_tabs.selected_index == 1
+        is_pro = is_pro_mode[0]
         dpi_val = int(dpi_dropdown.value)
 
         progress_bar.visible = True
@@ -833,18 +842,34 @@ def main(page: ft.Page):
                 if df_1d is None or len(df_1d) < 60:
                     continue
 
-                df_1h = compute_indicators(yf.download(sym, period="1mo", interval="1h", progress=False))
-                df_1w = compute_indicators(yf.download(sym, period="2y", interval="1wk", progress=False))
-                df_1m = compute_indicators(yf.download(sym, period="5y", interval="1mo", progress=False))
-
-                matched, tag = evaluate_stock(
-                    df_1h, df_1d, df_1w, df_1m,
-                    preset_cfg=preset_config,
-                    match_mode=match_mode_radio.value,
-                    pro_cfg=pro_config,
-                    pro_price_cfg=pro_price_rules,
-                    is_pro_mode=is_pro,
-                )
+                if not is_pro:
+                    # 4x Speed Boost: Evaluate Daily first before fetching 1H/1W/1M
+                    matched, tag = evaluate_stock(
+                        None, df_1d, None, None,
+                        preset_cfg=preset_config,
+                        match_mode=match_mode_radio.value,
+                        pro_cfg=pro_config,
+                        pro_price_cfg=pro_price_rules,
+                        is_pro_mode=False,
+                    )
+                    if not matched:
+                        time.sleep(0.1)
+                        continue
+                    df_1h = compute_indicators(yf.download(sym, period="1mo", interval="1h", progress=False))
+                    df_1w = compute_indicators(yf.download(sym, period="2y", interval="1wk", progress=False))
+                    df_1m = compute_indicators(yf.download(sym, period="5y", interval="1mo", progress=False))
+                else:
+                    df_1h = compute_indicators(yf.download(sym, period="1mo", interval="1h", progress=False))
+                    df_1w = compute_indicators(yf.download(sym, period="2y", interval="1wk", progress=False))
+                    df_1m = compute_indicators(yf.download(sym, period="5y", interval="1mo", progress=False))
+                    matched, tag = evaluate_stock(
+                        df_1h, df_1d, df_1w, df_1m,
+                        preset_cfg=preset_config,
+                        match_mode=match_mode_radio.value,
+                        pro_cfg=pro_config,
+                        pro_price_cfg=pro_price_rules,
+                        is_pro_mode=True,
+                    )
 
                 if matched:
                     path = render_stacked_chart(sym, df_1h, df_1d, df_1w, df_1m, tag, dpi=dpi_val)
@@ -866,23 +891,24 @@ def main(page: ft.Page):
     def stop_scan(e):
         stop_flag[0] = True
 
-    scan_btn = ft.ElevatedButton("🚀 RUN SCAN", on_click=start_scan, bgcolor="#0284C7", color="white", height=44)
-    stop_btn = ft.ElevatedButton("⏹ STOP", on_click=stop_scan, bgcolor="#DC2626", color="white", height=44, visible=False)
+    scan_btn = ft.Button("RUN SCAN", on_click=start_scan, bgcolor="#0284C7", color="white", height=44)
+    stop_btn = ft.Button("STOP", on_click=stop_scan, bgcolor="#DC2626", color="white", height=44, visible=False)
 
     action_row = ft.Row(
         visible=False,
         alignment=ft.MainAxisAlignment.SPACE_EVENLY,
         controls=[
-            ft.ElevatedButton("❌ Discard", on_click=do_discard, bgcolor="#EF4444", color="white", width=140),
-            ft.ElevatedButton("⭐ Shortlist", on_click=do_shortlist, bgcolor="#10B981", color="white", width=140),
+            ft.Button("Discard", on_click=do_discard, bgcolor="#EF4444", color="white", width=140),
+            ft.Button("Shortlist", on_click=do_shortlist, bgcolor="#10B981", color="white", width=140),
         ],
     )
 
-    export_btn = ft.FilledButton(
-        text="EXPORT SHORTLISTED PDF (0 SELECTED)",
+    export_btn = ft.Button(
+        "EXPORT SHORTLISTED PDF (0 SELECTED)",
         disabled=True,
         on_click=export_shortlisted_pdf,
-        style=ft.ButtonStyle(bgcolor="#06B6D4", color="white"),
+        bgcolor="#06B6D4",
+        color="white",
         height=48,
     )
 
@@ -898,7 +924,7 @@ def main(page: ft.Page):
             ft.Icon(ft.Icons.TRENDING_UP, color="#10B981", size=26),
             ft.Text("NSE Trending Screener", size=20, weight=ft.FontWeight.BOLD),
         ], alignment=ft.MainAxisAlignment.CENTER),
-        mode_tabs,
+        mode_row,
         ft.Row([dpi_dropdown, scan_btn, stop_btn], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
         custom_tickers_input,
         presets_panel,
@@ -919,4 +945,4 @@ def main(page: ft.Page):
 
 
 if __name__ == "__main__":
-    ft.app(target=main)
+    ft.run(main)
