@@ -88,6 +88,14 @@ LOOKBACK_DAYS = {
     "1Y / 52W (252D)": 252,
 }
 
+# User-selectable chart plotting durations (label -> max bars to plot)
+CHART_DURATIONS = {
+    "1H": {"7D (50)": 50, "15D (100)": 100, "30D (140)": 140, "60D (250)": 250},
+    "1D": {"6M (126)": 126, "9M (190)": 190, "1Y (252)": 252, "1.5Y (378)": 378, "2Y (504)": 504},
+    "1W": {"2Y (104)": 104, "3Y (156)": 156, "5Y (260)": 260},
+    "1M": {"5Y (60)": 60, "10Y (120)": 120, "15Y (180)": 180, "20Y (240)": 240},
+}
+
 
 def fetch_watchlist(index_name, status_cb=None):
     """Fetches NSE index CSV using fast mirrors, strict timeouts, and 7-day local cache."""
@@ -143,7 +151,7 @@ def fetch_watchlist(index_name, status_cb=None):
                     return NIFTY_50_FALLBACK
             else:
                 if status_cb:
-                    status_cb(f"NSE mirrors unreachable; using NIFTY 50 fallback.")
+                    status_cb("NSE mirrors unreachable; using NIFTY 50 fallback.")
                 return NIFTY_50_FALLBACK
 
     try:
@@ -270,10 +278,6 @@ def cluster_levels(levels, tol=0.02):
 
 
 def check_trend_reversal_hh_hl(df_1d, lookback_days=126, near_high_pct=5.0):
-    """
-    Detects: Prior pullback/downtrend -> Structure shift to Higher High & Higher Low (HH/HL)
-    -> Currently within `near_high_pct`% of the lookback (6M/9M) high.
-    """
     if df_1d is None or len(df_1d) < max(lookback_days, 80):
         return False
 
@@ -308,7 +312,6 @@ def check_trend_reversal_hh_hl(df_1d, lookback_days=126, near_high_pct=5.0):
 # 3. SCREENING EVALUATOR (PRESETS & PRO)
 # ==========================================
 def check_rsi_bounds(df, rsi_rule):
-    """Checks both Min (>=) and Max (<=) RSI bounds if enabled."""
     if not rsi_rule["enabled"]:
         return True, 0
     if df is None or "RSI14" not in df or pd.isna(df["RSI14"].iloc[-1]):
@@ -513,7 +516,7 @@ def evaluate_stock(df_1h, df_1d, df_1w, df_1m, preset_cfg, match_mode, pro_rsi_c
 
 
 # ==========================================
-# 4. 4-TIMEFRAME STACKED CHART RENDERER (DARK/LIGHT + S/R)
+# 4. 4-TIMEFRAME STACKED CHART RENDERER (CUSTOM DURATIONS + DARK/LIGHT + S/R)
 # ==========================================
 CHART_PALETTES = {
     "Dark": {
@@ -562,10 +565,17 @@ def draw_dashed_hline(draw, x0, x1, y, color, dash=6, gap=4):
         x += dash + gap
 
 
-def render_stacked_chart(ticker, df_1h, df_1d, df_1w, df_1m, reason_tag, dpi=100, theme="Dark", draw_sr=True):
+def render_stacked_chart(ticker, df_1h, df_1d, df_1w, df_1m, reason_tag, dpi=100, theme="Dark", draw_sr=True, dur_cfg=None):
     pal = CHART_PALETTES.get(theme, CHART_PALETTES["Dark"])
+    dur_cfg = dur_cfg or {
+        "1H": ("15D (100)", 100),
+        "1D": ("9M (190)", 190),
+        "1W": ("5Y (260)", 260),
+        "1M": ("15Y (180)", 180),
+    }
+
     scale = 1.5 if dpi >= 150 else 1.0
-    W, H = int(960 * scale), int(1420 * scale)
+    W, H = int(960 * scale), int(1460 * scale)
     img = Image.new("RGB", (W, H), pal["bg"])
     draw = ImageDraw.Draw(img)
     font = ImageFont.load_default()
@@ -582,10 +592,10 @@ def render_stacked_chart(ticker, df_1h, df_1d, df_1w, df_1m, reason_tag, dpi=100
     )
 
     panels = [
-        ("1H (Hourly) - Recent Intraday", df_1h, True, 140, "%d %b"),
-        ("1D (Daily) - 2 Year Period", df_1d, False, 504, "%b %y"),
-        ("1W (Weekly) - 5 Year Period", df_1w, False, 260, "%b %y"),
-        ("1M (Monthly) - Long-Term (up to 15Y)", df_1m, False, 180, "%Y"),
+        (f"1H (Hourly) - {dur_cfg['1H'][0]}", df_1h, True, dur_cfg["1H"][1], "%d %b"),
+        (f"1D (Daily) - {dur_cfg['1D'][0]}", df_1d, False, dur_cfg["1D"][1], "%b %y"),
+        (f"1W (Weekly) - {dur_cfg['1W'][0]}", df_1w, False, dur_cfg["1W"][1], "%b %y"),
+        (f"1M (Monthly) - {dur_cfg['1M'][0]}", df_1m, False, dur_cfg["1M"][1], "%Y"),
     ]
 
     top_offset = int(50 * scale)
@@ -639,7 +649,7 @@ def render_stacked_chart(ticker, df_1h, df_1d, df_1w, df_1m, reason_tag, dpi=100
             draw.text((W - right_pad + 6, gy - 5), f"{g_price:.1f}", fill=pal["axis"], font=font)
 
         step_x = plot_w / max(n, 1)
-        candle_w = max(int(step_x * 0.65), 1)
+        candle_w = max(int(step_x * 0.68), 2 if n <= 260 else 1)
 
         # X-axis date ticks
         tick_count = min(5, n)
@@ -718,13 +728,13 @@ def render_stacked_chart(ticker, df_1h, df_1d, df_1w, df_1m, reason_tag, dpi=100
 
 
 # ==========================================
-# 5. FLET 1.0 ANDROID UI APPLICATION
+# 5. FLET 1.0 ANDROID UI (PORTRAIT-OPTIMIZED)
 # ==========================================
 def main(page: ft.Page):
     page.title = "NSE Trending Screener"
     page.theme_mode = ft.ThemeMode.DARK
     page.bgcolor = "#0B0F19"
-    page.padding = 12
+    page.padding = 10
     page.scroll = ft.ScrollMode.AUTO
 
     # App State
@@ -747,7 +757,7 @@ def main(page: ft.Page):
         "Trend Reversal (HH/HL)": {
             "enabled": False,
             "rules": {
-                "lookback_days": {"enabled": True, "label": "Lookback Days (126=6M, 189=9M)", "val": 126.0},
+                "lookback_days": {"enabled": True, "label": "Lookback (126=6M, 189=9M)", "val": 126.0},
                 "near_pct":      {"enabled": True, "label": "Within % of Period High", "val": 5.0},
             },
         },
@@ -787,20 +797,20 @@ def main(page: ft.Page):
 
     # Pro Multi-Timeframe RSI (Min & Max bounds)
     pro_rsi_config = {
-        "rsi_1h": {"enabled": False, "label": "1H RSI", "min": 50.0, "max": 100.0},
-        "rsi_1d": {"enabled": True,  "label": "1D RSI", "min": 0.0,  "max": 40.0},
-        "rsi_1w": {"enabled": True,  "label": "1W RSI", "min": 60.0, "max": 100.0},
-        "rsi_1m": {"enabled": True,  "label": "1M RSI", "min": 60.0, "max": 100.0},
+        "rsi_1h": {"enabled": False, "label": "Hourly (1H) RSI",  "min": 50.0, "max": 100.0},
+        "rsi_1d": {"enabled": True,  "label": "Daily (1D) RSI",   "min": 0.0,  "max": 40.0},
+        "rsi_1w": {"enabled": True,  "label": "Weekly (1W) RSI",  "min": 60.0, "max": 100.0},
+        "rsi_1m": {"enabled": True,  "label": "Monthly (1M) RSI", "min": 60.0, "max": 100.0},
     }
 
     # Pro Other Technical Indicators
     pro_config = {
         "stoch_rsi":   {"enabled": False, "label": "Stoch RSI %K >=", "val": 60.0},
-        "stoch_cross": {"enabled": False, "label": "Stoch RSI %K > %D (Bullish)", "val": None},
+        "stoch_cross": {"enabled": False, "label": "Stoch RSI %K > %D", "val": None},
         "macd_bull":   {"enabled": False, "label": "MACD > Signal (Bullish)", "val": None},
         "vwap_1h":     {"enabled": False, "label": "1H Price > VWAP", "val": None},
-        "ema_align":   {"enabled": False, "label": "EMA Stack (22 > 50 > 200)", "val": None},
-        "sma_align":   {"enabled": False, "label": "SMA Stack (20 > 50 > 200)", "val": None},
+        "ema_align":   {"enabled": False, "label": "EMA Stack (22>50>200)", "val": None},
+        "sma_align":   {"enabled": False, "label": "SMA Stack (20>50>200)", "val": None},
         "adx_min":     {"enabled": False, "label": "ADX (14) >=", "val": 20.0},
         "vol_mult":    {"enabled": False, "label": "Volume > 20D Avg x", "val": 1.5},
     }
@@ -845,7 +855,7 @@ def main(page: ft.Page):
         },
     }
 
-    # --- UI Builders ---
+    # --- Portrait-Safe UI Builders ---
     def build_rsi_minmax_row(rsi_dict):
         def on_check(e):
             rsi_dict["enabled"] = e.control.value
@@ -864,63 +874,63 @@ def main(page: ft.Page):
             except ValueError:
                 pass
 
-        return ft.Row(
-            [
+        return ft.Container(
+            bgcolor="#0F172A",
+            border_radius=6,
+            padding=6,
+            content=ft.Column([
                 ft.Checkbox(label=rsi_dict["label"], value=rsi_dict["enabled"], on_change=on_check),
-                ft.Row(
-                    [
-                        ft.TextField(
-                            label="Min >=",
-                            value="" if rsi_dict["min"] is None else str(int(rsi_dict["min"])),
-                            width=70,
-                            height=38,
-                            text_size=12,
-                            content_padding=6,
-                            keyboard_type=ft.KeyboardType.NUMBER,
-                            on_change=on_min,
-                        ),
-                        ft.TextField(
-                            label="Max <=",
-                            value="" if rsi_dict["max"] is None else str(int(rsi_dict["max"])),
-                            width=70,
-                            height=38,
-                            text_size=12,
-                            content_padding=6,
-                            keyboard_type=ft.KeyboardType.NUMBER,
-                            on_change=on_max,
-                        ),
-                    ],
-                    spacing=6,
-                ),
-            ],
-            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                ft.Row([
+                    ft.TextField(
+                        label="Min >=",
+                        value="" if rsi_dict["min"] is None else str(int(rsi_dict["min"])),
+                        expand=True,
+                        height=38,
+                        text_size=12,
+                        content_padding=6,
+                        keyboard_type=ft.KeyboardType.NUMBER,
+                        on_change=on_min,
+                    ),
+                    ft.TextField(
+                        label="Max <=",
+                        value="" if rsi_dict["max"] is None else str(int(rsi_dict["max"])),
+                        expand=True,
+                        height=38,
+                        text_size=12,
+                        content_padding=6,
+                        keyboard_type=ft.KeyboardType.NUMBER,
+                        on_change=on_max,
+                    ),
+                ], spacing=8),
+            ], spacing=4),
         )
 
     def build_rule_row(rule_dict):
         def on_check(e):
             rule_dict["enabled"] = e.control.value
 
-        controls = [
-            ft.Checkbox(label=rule_dict["label"], value=rule_dict["enabled"], on_change=on_check)
-        ]
-        if rule_dict["val"] is not None:
-            def on_num(e):
-                try:
-                    rule_dict["val"] = float(e.control.value)
-                except ValueError:
-                    pass
-            controls.append(
-                ft.TextField(
-                    value=str(rule_dict["val"]),
-                    width=72,
-                    height=36,
-                    text_size=12,
-                    content_padding=6,
-                    keyboard_type=ft.KeyboardType.NUMBER,
-                    on_change=on_num,
-                )
-            )
-        return ft.Row(controls, alignment=ft.MainAxisAlignment.SPACE_BETWEEN)
+        cb = ft.Checkbox(label=rule_dict["label"], value=rule_dict["enabled"], on_change=on_check)
+        if rule_dict["val"] is None:
+            return cb
+
+        def on_num(e):
+            try:
+                rule_dict["val"] = float(e.control.value)
+            except ValueError:
+                pass
+
+        return ft.Row([
+            ft.Container(content=cb, expand=True),
+            ft.TextField(
+                value=str(rule_dict["val"]),
+                width=68,
+                height=36,
+                text_size=12,
+                content_padding=6,
+                keyboard_type=ft.KeyboardType.NUMBER,
+                on_change=on_num,
+            ),
+        ], spacing=6)
 
     def build_preset_card(name):
         p_data = preset_config[name]
@@ -944,9 +954,12 @@ def main(page: ft.Page):
             padding=8,
             content=ft.Column([
                 ft.Row([
-                    ft.Checkbox(label=name, value=p_data["enabled"], on_change=toggle_preset),
+                    ft.Container(
+                        content=ft.Checkbox(label=name, value=p_data["enabled"], on_change=toggle_preset),
+                        expand=True,
+                    ),
                     ft.IconButton(icon=ft.Icons.TUNE, icon_size=18, tooltip="Adjust sub-rules", on_click=toggle_expand),
-                ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                ]),
                 rules_col,
             ], spacing=4),
         )
@@ -974,25 +987,25 @@ def main(page: ft.Page):
                     ft.Dropdown(
                         value=rule_dict["period"],
                         options=[ft.dropdown.Option(k) for k in LOOKBACK_DAYS.keys()],
-                        width=165,
+                        expand=True,
                         text_size=12,
                         on_select=on_period,
                     ),
                     ft.TextField(
                         label="%",
                         value=str(rule_dict["pct"]),
-                        width=75,
-                        height=38,
+                        width=70,
+                        height=40,
                         text_size=12,
                         content_padding=6,
                         keyboard_type=ft.KeyboardType.NUMBER,
                         on_change=on_pct,
                     ),
-                ], spacing=10),
+                ], spacing=8),
             ], spacing=4),
         )
 
-    # --- Watchlist, Chart Theme, S/R Toggle & Pagination ---
+    # --- Watchlist, Chart Theme, Durations & Pagination (All Portrait-Safe) ---
     watchlist_dropdown = ft.Dropdown(
         label="Watchlist / Index",
         value="NIFTY 500",
@@ -1008,7 +1021,7 @@ def main(page: ft.Page):
             ft.dropdown.Option("Dark", "Dark (Night)"),
             ft.dropdown.Option("Light", "Light (Day)"),
         ],
-        width=155,
+        expand=True,
         text_size=12,
     )
 
@@ -1019,16 +1032,57 @@ def main(page: ft.Page):
             ft.dropdown.Option("100", "Fast (100)"),
             ft.dropdown.Option("150", "HD (150)"),
         ],
-        width=135,
+        expand=True,
         text_size=12,
     )
 
-    draw_sr_checkbox = ft.Checkbox(label="Draw Support & Resistance Lines on Chart", value=True)
+    # Chart Duration Selectors
+    dd_dur_1h = ft.Dropdown(
+        label="1H Duration",
+        value="15D (100)",
+        options=[ft.dropdown.Option(k) for k in CHART_DURATIONS["1H"].keys()],
+        expand=True,
+        text_size=12,
+    )
+    dd_dur_1d = ft.Dropdown(
+        label="1D Duration",
+        value="9M (190)",
+        options=[ft.dropdown.Option(k) for k in CHART_DURATIONS["1D"].keys()],
+        expand=True,
+        text_size=12,
+    )
+    dd_dur_1w = ft.Dropdown(
+        label="1W Duration",
+        value="5Y (260)",
+        options=[ft.dropdown.Option(k) for k in CHART_DURATIONS["1W"].keys()],
+        expand=True,
+        text_size=12,
+    )
+    dd_dur_1m = ft.Dropdown(
+        label="1M Duration",
+        value="15Y (180)",
+        options=[ft.dropdown.Option(k) for k in CHART_DURATIONS["1M"].keys()],
+        expand=True,
+        text_size=12,
+    )
+
+    draw_sr_checkbox = ft.Checkbox(label="Draw Support & Resistance Lines", value=True)
+
+    chart_settings_tile = ft.ExpansionTile(
+        title=ft.Text("Chart Durations & S/R Settings", size=13, weight=ft.FontWeight.W_600),
+        subtitle=ft.Text("1D: 9M (crisp) | 1W: 5Y | 1M: 15Y | 1H: 15D", size=11, color="#94A3B8"),
+        controls=[
+            ft.Row([dd_dur_1h, dd_dur_1d], spacing=8),
+            ft.Container(height=6),
+            ft.Row([dd_dur_1w, dd_dur_1m], spacing=8),
+            draw_sr_checkbox,
+        ],
+    )
 
     start_idx_input = ft.TextField(
         label="Start #",
         value="1",
-        width=85,
+        expand=True,
         height=42,
         text_size=12,
         content_padding=6,
@@ -1038,7 +1092,7 @@ def main(page: ft.Page):
     batch_size_input = ft.TextField(
         label="Batch Size",
         value="50",
-        width=95,
+        expand=True,
         height=42,
         text_size=12,
         content_padding=6,
@@ -1056,7 +1110,7 @@ def main(page: ft.Page):
             pass
 
     next_batch_btn = ft.Button(
-        "NEXT BATCH",
+        "NEXT",
         on_click=advance_batch,
         bgcolor="#475569",
         color="white",
@@ -1064,18 +1118,19 @@ def main(page: ft.Page):
     )
 
     custom_tickers_input = ft.TextField(
-        label="Custom Tickers (optional, overrides index, e.g. ZOMATO.NS, HAL.NS)",
+        label="Custom Tickers (optional, e.g. HAL, TCS)",
         hint_text="Leave blank to scan selected index",
         text_size=12,
         height=44,
     )
 
+    # Stacked vertically so it never clips in Portrait mode
     match_mode_radio = ft.RadioGroup(
         value="ANY",
-        content=ft.Row([
-            ft.Radio(value="ANY", label="Match ANY checked (OR)"),
-            ft.Radio(value="ALL", label="Match ALL checked (AND)"),
-        ]),
+        content=ft.Column([
+            ft.Radio(value="ANY", label="Match ANY checked preset (OR)"),
+            ft.Radio(value="ALL", label="Match ALL checked presets (AND)"),
+        ], spacing=0),
     )
 
     presets_panel = ft.Column(
@@ -1088,16 +1143,16 @@ def main(page: ft.Page):
         bgcolor="#111827",
         border=ft.Border.all(1, "#1E293B"),
         border_radius=8,
-        padding=10,
+        padding=8,
         content=ft.Column(
             controls=(
-                [ft.Text("Multi-Timeframe RSI (Min >= & Max <=)", color="#38BDF8", weight=ft.FontWeight.BOLD)]
+                [ft.Text("Multi-Timeframe RSI (Min >= & Max <=)", color="#38BDF8", weight=ft.FontWeight.BOLD, size=13)]
                 + [build_rsi_minmax_row(r) for r in pro_rsi_config.values()]
                 + [ft.Divider(color="#1E293B"),
-                   ft.Text("Other Technical Indicators", color="#38BDF8", weight=ft.FontWeight.BOLD)]
+                   ft.Text("Other Technical Indicators", color="#38BDF8", weight=ft.FontWeight.BOLD, size=13)]
                 + [build_rule_row(r) for r in pro_config.values()]
                 + [ft.Divider(color="#1E293B"),
-                   ft.Text("Trend Reversal & High / Low / S&R Rules", color="#38BDF8", weight=ft.FontWeight.BOLD)]
+                   ft.Text("Trend Reversal & High / Low / S&R", color="#38BDF8", weight=ft.FontWeight.BOLD, size=13)]
                 + [build_price_rule_row(r) for r in pro_price_rules.values()]
             ),
             spacing=6,
@@ -1113,33 +1168,33 @@ def main(page: ft.Page):
         page.update()
 
     beginner_mode_btn = ft.Button(
-        "BEGINNER PRESETS",
+        "PRESETS",
         bgcolor="#0284C7",
         color="white",
         expand=True,
-        height=42,
+        height=40,
         on_click=lambda e: set_mode(False),
     )
     pro_mode_btn = ft.Button(
-        "PRO CUSTOM MODE",
+        "PRO CUSTOM",
         bgcolor="#1E293B",
         color="white",
         expand=True,
-        height=42,
+        height=40,
         on_click=lambda e: set_mode(True),
     )
     mode_row = ft.Row([beginner_mode_btn, pro_mode_btn], spacing=8)
 
     # --- Gallery & PDF Controls ---
-    progress_bar = ft.ProgressBar(width=360, color="#06B6D4", visible=False)
+    progress_bar = ft.ProgressBar(color="#06B6D4", visible=False)
     status_label = ft.Text("Ready to scan.", color="#94A3B8", size=12)
-    counter_label = ft.Text("Stock 0 of 0 • 0 Shortlisted", color="#E2E8F0", weight=ft.FontWeight.BOLD)
+    counter_label = ft.Text("Stock 0 of 0 • 0 Shortlisted", color="#E2E8F0", weight=ft.FontWeight.BOLD, size=13)
     chart_holder = ft.Container()
-    empty_msg = ft.Text("Run a scan to generate swipeable 4-timeframe charts.", color="#64748B")
+    empty_msg = ft.Text("Run a scan to generate swipeable 4-timeframe charts.", color="#64748B", size=12)
 
     def update_export_btn():
         cnt = len(shortlisted_charts)
-        export_btn.content = f"EXPORT SHORTLISTED PDF ({cnt} SELECTED)"
+        export_btn.content = f"EXPORT SHORTLISTED PDF ({cnt})"
         export_btn.disabled = cnt == 0
         page.update()
 
@@ -1267,6 +1322,12 @@ def main(page: ft.Page):
             dpi_val = int(dpi_dropdown.value)
             selected_theme = chart_theme_dropdown.value
             show_sr = draw_sr_checkbox.value
+            dur_cfg = {
+                "1H": (dd_dur_1h.value, CHART_DURATIONS["1H"][dd_dur_1h.value]),
+                "1D": (dd_dur_1d.value, CHART_DURATIONS["1D"][dd_dur_1d.value]),
+                "1W": (dd_dur_1w.value, CHART_DURATIONS["1W"][dd_dur_1w.value]),
+                "1M": (dd_dur_1m.value, CHART_DURATIONS["1M"][dd_dur_1m.value]),
+            }
 
             for i, sym in enumerate(watchlist):
                 if stop_flag[0]:
@@ -1313,7 +1374,7 @@ def main(page: ft.Page):
                     if matched:
                         path = render_stacked_chart(
                             sym, df_1h, df_1d, df_1w, df_1m, tag,
-                            dpi=dpi_val, theme=selected_theme, draw_sr=show_sr
+                            dpi=dpi_val, theme=selected_theme, draw_sr=show_sr, dur_cfg=dur_cfg
                         )
                         all_screened_charts.append({"ticker": sym, "path": path, "reason": tag})
 
@@ -1341,20 +1402,20 @@ def main(page: ft.Page):
 
     action_row = ft.Row(
         visible=False,
-        alignment=ft.MainAxisAlignment.SPACE_EVENLY,
+        spacing=10,
         controls=[
-            ft.Button("Discard", on_click=do_discard, bgcolor="#EF4444", color="white", width=140),
-            ft.Button("Shortlist", on_click=do_shortlist, bgcolor="#10B981", color="white", width=140),
+            ft.Button("Discard", on_click=do_discard, bgcolor="#EF4444", color="white", expand=True),
+            ft.Button("Shortlist", on_click=do_shortlist, bgcolor="#10B981", color="white", expand=True),
         ],
     )
 
     export_btn = ft.Button(
-        "EXPORT SHORTLISTED PDF (0 SELECTED)",
+        "EXPORT SHORTLISTED PDF (0)",
         disabled=True,
         on_click=export_shortlisted_pdf,
         bgcolor="#06B6D4",
         color="white",
-        height=48,
+        height=46,
     )
 
     disclaimer = ft.Text(
@@ -1365,16 +1426,16 @@ def main(page: ft.Page):
     )
 
     page.add(
-        ft.Container(height=12),
+        ft.Container(height=18),
         ft.Row([
-            ft.Icon(ft.Icons.TRENDING_UP, color="#10B981", size=26),
-            ft.Text("NSE Trending Screener", size=20, weight=ft.FontWeight.BOLD),
+            ft.Icon(ft.Icons.TRENDING_UP, color="#10B981", size=24),
+            ft.Text("NSE Trending Screener", size=19, weight=ft.FontWeight.BOLD),
         ], alignment=ft.MainAxisAlignment.CENTER),
         mode_row,
         ft.Row([watchlist_dropdown]),
-        ft.Row([chart_theme_dropdown, dpi_dropdown], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-        draw_sr_checkbox,
-        ft.Row([start_idx_input, batch_size_input, next_batch_btn], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+        ft.Row([chart_theme_dropdown, dpi_dropdown], spacing=8),
+        chart_settings_tile,
+        ft.Row([start_idx_input, batch_size_input, next_batch_btn], spacing=6),
         ft.Row([scan_btn, stop_btn], spacing=8),
         custom_tickers_input,
         presets_panel,
