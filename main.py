@@ -4,7 +4,7 @@ import gc
 import time
 import datetime
 import threading
-import urllib.request
+import requests
 import pandas as pd
 import yfinance as yf
 import flet as ft
@@ -24,7 +24,10 @@ def get_output_dir():
         os.remove(test_file)
         return android_dl
     except Exception:
-        fallback = os.path.join(os.path.expanduser("~"), "nse_screener_output")
+        fallback = os.path.join(
+            os.getenv("FLET_APP_STORAGE_DATA", os.path.expanduser("~")),
+            "nse_screener_output",
+        )
         os.makedirs(fallback, exist_ok=True)
         return fallback
 
@@ -46,12 +49,35 @@ NIFTY_50_FALLBACK = [
 ]
 
 INDEX_URLS = {
-    "NIFTY 50": "https://archives.nseindia.com/content/indices/ind_nifty50list.csv",
-    "NIFTY Midcap 150": "https://archives.nseindia.com/content/indices/ind_niftymidcap150list.csv",
-    "NIFTY Smallcap 250": "https://archives.nseindia.com/content/indices/ind_niftysmallcap250list.csv",
-    "NIFTY 500": "https://archives.nseindia.com/content/indices/ind_nifty500list.csv",
-    "NIFTY 750 / Total Market": "https://archives.nseindia.com/content/indices/ind_niftytotalmarket_list.csv",
-    "ALL NSE Stocks": "https://archives.nseindia.com/content/equities/EQUITY_L.csv",
+    "NIFTY 50": [
+        "https://nsearchives.nseindia.com/content/indices/ind_nifty50list.csv",
+        "https://www.niftyindices.com/IndexConstituent/ind_nifty50list.csv",
+        "https://archives.nseindia.com/content/indices/ind_nifty50list.csv",
+    ],
+    "NIFTY Midcap 150": [
+        "https://nsearchives.nseindia.com/content/indices/ind_niftymidcap150list.csv",
+        "https://www.niftyindices.com/IndexConstituent/ind_niftymidcap150list.csv",
+        "https://archives.nseindia.com/content/indices/ind_niftymidcap150list.csv",
+    ],
+    "NIFTY Smallcap 250": [
+        "https://nsearchives.nseindia.com/content/indices/ind_niftysmallcap250list.csv",
+        "https://www.niftyindices.com/IndexConstituent/ind_niftysmallcap250list.csv",
+        "https://archives.nseindia.com/content/indices/ind_niftysmallcap250list.csv",
+    ],
+    "NIFTY 500": [
+        "https://nsearchives.nseindia.com/content/indices/ind_nifty500list.csv",
+        "https://www.niftyindices.com/IndexConstituent/ind_nifty500list.csv",
+        "https://archives.nseindia.com/content/indices/ind_nifty500list.csv",
+    ],
+    "NIFTY 750 / Total Market": [
+        "https://nsearchives.nseindia.com/content/indices/ind_niftytotalmarket_list.csv",
+        "https://www.niftyindices.com/IndexConstituent/ind_niftytotalmarket_list.csv",
+        "https://archives.nseindia.com/content/indices/ind_niftytotalmarket_list.csv",
+    ],
+    "ALL NSE Stocks": [
+        "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv",
+        "https://archives.nseindia.com/content/equities/EQUITY_L.csv",
+    ],
 }
 
 LOOKBACK_DAYS = {
@@ -63,10 +89,10 @@ LOOKBACK_DAYS = {
 }
 
 
-def fetch_watchlist(index_name):
-    """Fetches official NSE index CSV with 7-day local cache; falls back to NIFTY 50 if offline."""
-    url = INDEX_URLS.get(index_name)
-    if not url:
+def fetch_watchlist(index_name, status_cb=None):
+    """Fetches NSE index CSV using fast mirrors, strict timeouts, and 7-day local cache."""
+    urls = INDEX_URLS.get(index_name, [])
+    if not urls:
         return NIFTY_50_FALLBACK
 
     safe_file = index_name.replace(" ", "_").replace("/", "_") + ".csv"
@@ -86,24 +112,38 @@ def fetch_watchlist(index_name):
             csv_text = None
 
     if not csv_text:
-        try:
-            req = urllib.request.Request(
-                url,
-                headers={
-                    "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36",
-                    "Accept": "text/csv,text/plain,*/*",
-                },
-            )
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                csv_text = resp.read().decode("utf-8", errors="ignore")
-            with open(cache_path, "w", encoding="utf-8") as f:
-                f.write(csv_text)
-        except Exception as e:
-            print(f"Index download failed for {index_name}: {e}")
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
+            "Accept": "text/csv,text/plain,*/*",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Connection": "close",
+        }
+        for idx, url in enumerate(urls, 1):
+            if status_cb:
+                status_cb(f"Loading {index_name} (mirror {idx}/{len(urls)})...")
+            try:
+                resp = requests.get(url, headers=headers, timeout=(4, 6))
+                if resp.status_code == 200 and "," in resp.text and len(resp.text) > 100:
+                    csv_text = resp.text
+                    try:
+                        with open(cache_path, "w", encoding="utf-8") as f:
+                            f.write(csv_text)
+                    except Exception:
+                        pass
+                    break
+            except Exception as e:
+                print(f"Mirror {idx} failed ({url}): {e}")
+
+        if not csv_text:
             if os.path.exists(cache_path):
-                with open(cache_path, "r", encoding="utf-8") as f:
-                    csv_text = f.read()
+                try:
+                    with open(cache_path, "r", encoding="utf-8") as f:
+                        csv_text = f.read()
+                except Exception:
+                    return NIFTY_50_FALLBACK
             else:
+                if status_cb:
+                    status_cb(f"NSE mirrors unreachable; using NIFTY 50 fallback.")
                 return NIFTY_50_FALLBACK
 
     try:
@@ -244,11 +284,9 @@ def check_trend_reversal_hh_hl(df_1d, lookback_days=126, near_high_pct=5.0):
     period_high = float(sub["High"].max())
     period_low = float(sub["Low"].min())
 
-    # 1. Must have experienced a meaningful prior pullback/downtrend (>= 10% below period high)
     if (period_high - period_low) / max(period_high, 1e-6) < 0.10:
         return False
 
-    # 2. Recent swing pivots show Higher High (HH) and Higher Low (HL)
     p_highs, p_lows = find_pivots(highs, lows, window=5)
     if len(p_highs) < 2 or len(p_lows) < 2:
         return False
@@ -258,7 +296,6 @@ def check_trend_reversal_hh_hl(df_1d, lookback_days=126, near_high_pct=5.0):
     if not (hh and hl):
         return False
 
-    # 3. Price is above EMA22 and approaching the 6M/9M high
     ema22 = float(sub["EMA22"].iloc[-1])
     if close < ema22:
         return False
@@ -1180,8 +1217,12 @@ def main(page: ft.Page):
             imgs[0].save(pdf_path, save_all=True, append_images=imgs[1:])
             notify(f"Saved {len(imgs)} shortlisted charts to: {pdf_path}")
 
-    # --- Background Scanner Thread ---
+    # --- Background Scanner Thread (Crash-Proof) ---
     def run_scan_worker():
+        def set_status(msg):
+            status_label.value = msg
+            page.update()
+
         stop_flag[0] = False
         all_screened_charts.clear()
         shortlisted_charts.clear()
@@ -1193,103 +1234,101 @@ def main(page: ft.Page):
         stop_btn.visible = True
         page.update()
 
-        raw_custom = custom_tickers_input.value.strip()
-        if raw_custom:
-            full_list = [
-                (t.strip().upper() if t.strip().upper().endswith(".NS") else f"{t.strip().upper()}.NS")
-                for t in raw_custom.split(",") if t.strip()
-            ]
-            watchlist = full_list
-            total_universe = len(full_list)
-        else:
-            idx_name = watchlist_dropdown.value
-            status_label.value = f"Loading {idx_name} constituents..."
-            page.update()
-            full_list = fetch_watchlist(idx_name)
-            total_universe = len(full_list)
+        try:
+            raw_custom = (custom_tickers_input.value or "").strip()
+            if raw_custom:
+                full_list = [
+                    (t.strip().upper() if t.strip().upper().endswith(".NS") else f"{t.strip().upper()}.NS")
+                    for t in raw_custom.split(",") if t.strip()
+                ]
+                watchlist = full_list
+                total_universe = len(full_list)
+            else:
+                idx_name = watchlist_dropdown.value
+                set_status(f"Loading {idx_name} constituents...")
+                full_list = fetch_watchlist(idx_name, status_cb=set_status)
+                total_universe = len(full_list)
 
-            try:
-                start_i = max(int(start_idx_input.value) - 1, 0)
-            except ValueError:
-                start_i = 0
-            try:
-                batch_sz = max(int(batch_size_input.value), 1)
-            except ValueError:
-                batch_sz = 50
+                try:
+                    start_i = max(int(start_idx_input.value) - 1, 0)
+                except ValueError:
+                    start_i = 0
+                try:
+                    batch_sz = max(int(batch_size_input.value), 1)
+                except ValueError:
+                    batch_sz = 50
 
-            watchlist = full_list[start_i:start_i + batch_sz]
-            if not watchlist:
-                status_label.value = f"Start #{start_i + 1} exceeds {idx_name} size ({total_universe}). Reset Start # to 1."
-                progress_bar.visible = False
-                scan_btn.disabled = False
-                stop_btn.visible = False
-                page.update()
-                return
+                watchlist = full_list[start_i:start_i + batch_sz]
+                if not watchlist:
+                    set_status(f"Start #{start_i + 1} exceeds {idx_name} size ({total_universe}). Reset Start # to 1.")
+                    return
 
-        is_pro = is_pro_mode[0]
-        dpi_val = int(dpi_dropdown.value)
-        selected_theme = chart_theme_dropdown.value
-        show_sr = draw_sr_checkbox.value
+            is_pro = is_pro_mode[0]
+            dpi_val = int(dpi_dropdown.value)
+            selected_theme = chart_theme_dropdown.value
+            show_sr = draw_sr_checkbox.value
 
-        for i, sym in enumerate(watchlist):
-            if stop_flag[0]:
-                status_label.value = "Scan stopped by user."
-                break
+            for i, sym in enumerate(watchlist):
+                if stop_flag[0]:
+                    set_status("Scan stopped by user.")
+                    break
 
-            status_label.value = f"Scanning {sym} ({i + 1}/{len(watchlist)} of {total_universe})..."
-            page.update()
+                set_status(f"Scanning {sym} ({i + 1}/{len(watchlist)} of {total_universe})...")
 
-            try:
-                df_1d = compute_indicators(yf.download(sym, period="2y", interval="1d", progress=False))
-                if df_1d is None or len(df_1d) < 60:
-                    continue
-
-                if not is_pro:
-                    matched, tag = evaluate_stock(
-                        None, df_1d, None, None,
-                        preset_cfg=preset_config,
-                        match_mode=match_mode_radio.value,
-                        pro_rsi_cfg=pro_rsi_config,
-                        pro_cfg=pro_config,
-                        pro_price_cfg=pro_price_rules,
-                        is_pro_mode=False,
-                    )
-                    if not matched:
-                        time.sleep(0.1)
+                try:
+                    df_1d = compute_indicators(yf.download(sym, period="2y", interval="1d", progress=False))
+                    if df_1d is None or len(df_1d) < 60:
                         continue
-                    df_1h = compute_indicators(yf.download(sym, period="60d", interval="1h", progress=False))
-                    df_1w = compute_indicators(yf.download(sym, period="5y", interval="1wk", progress=False))
-                    df_1m = compute_indicators(yf.download(sym, period="max", interval="1mo", progress=False))
-                else:
-                    df_1h = compute_indicators(yf.download(sym, period="60d", interval="1h", progress=False))
-                    df_1w = compute_indicators(yf.download(sym, period="5y", interval="1wk", progress=False))
-                    df_1m = compute_indicators(yf.download(sym, period="max", interval="1mo", progress=False))
-                    matched, tag = evaluate_stock(
-                        df_1h, df_1d, df_1w, df_1m,
-                        preset_cfg=preset_config,
-                        match_mode=match_mode_radio.value,
-                        pro_rsi_cfg=pro_rsi_config,
-                        pro_cfg=pro_config,
-                        pro_price_cfg=pro_price_rules,
-                        is_pro_mode=True,
-                    )
 
-                if matched:
-                    path = render_stacked_chart(
-                        sym, df_1h, df_1d, df_1w, df_1m, tag,
-                        dpi=dpi_val, theme=selected_theme, draw_sr=show_sr
-                    )
-                    all_screened_charts.append({"ticker": sym, "path": path, "reason": tag})
+                    if not is_pro:
+                        matched, tag = evaluate_stock(
+                            None, df_1d, None, None,
+                            preset_cfg=preset_config,
+                            match_mode=match_mode_radio.value,
+                            pro_rsi_cfg=pro_rsi_config,
+                            pro_cfg=pro_config,
+                            pro_price_cfg=pro_price_rules,
+                            is_pro_mode=False,
+                        )
+                        if not matched:
+                            time.sleep(0.1)
+                            continue
+                        df_1h = compute_indicators(yf.download(sym, period="60d", interval="1h", progress=False))
+                        df_1w = compute_indicators(yf.download(sym, period="5y", interval="1wk", progress=False))
+                        df_1m = compute_indicators(yf.download(sym, period="max", interval="1mo", progress=False))
+                    else:
+                        df_1h = compute_indicators(yf.download(sym, period="60d", interval="1h", progress=False))
+                        df_1w = compute_indicators(yf.download(sym, period="5y", interval="1wk", progress=False))
+                        df_1m = compute_indicators(yf.download(sym, period="max", interval="1mo", progress=False))
+                        matched, tag = evaluate_stock(
+                            df_1h, df_1d, df_1w, df_1m,
+                            preset_cfg=preset_config,
+                            match_mode=match_mode_radio.value,
+                            pro_rsi_cfg=pro_rsi_config,
+                            pro_cfg=pro_config,
+                            pro_price_cfg=pro_price_rules,
+                            is_pro_mode=True,
+                        )
 
-                time.sleep(0.15)
-            except Exception as ex:
-                print(f"Skipped {sym}: {ex}")
+                    if matched:
+                        path = render_stacked_chart(
+                            sym, df_1h, df_1d, df_1w, df_1m, tag,
+                            dpi=dpi_val, theme=selected_theme, draw_sr=show_sr
+                        )
+                        all_screened_charts.append({"ticker": sym, "path": path, "reason": tag})
 
-        progress_bar.visible = False
-        scan_btn.disabled = False
-        stop_btn.visible = False
-        status_label.value = f"Done! {len(all_screened_charts)} stocks matched in this batch."
-        show_current_chart()
+                    time.sleep(0.15)
+                except Exception as ex:
+                    print(f"Skipped {sym}: {ex}")
+
+            set_status(f"Done! {len(all_screened_charts)} stocks matched in this batch.")
+        except Exception as ex:
+            set_status(f"Scan error: {ex}")
+        finally:
+            progress_bar.visible = False
+            scan_btn.disabled = False
+            stop_btn.visible = False
+            show_current_chart()
 
     def start_scan(e):
         threading.Thread(target=run_scan_worker, daemon=True).start()
