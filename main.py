@@ -129,10 +129,9 @@ def fetch_watchlist(index_name):
 
 
 # ==========================================
-# 2. DATA & INDICATOR ENGINE
+# 2. DATA, INDICATORS & PIVOT ENGINE
 # ==========================================
 def clean_yf_df(df):
-    """Flattens MultiIndex columns returned by newer yfinance versions."""
     if df is None or df.empty:
         return None
     if isinstance(df.columns, pd.MultiIndex):
@@ -205,9 +204,86 @@ def compute_indicators(df):
     return df
 
 
+def find_pivots(highs, lows, window=5):
+    n = len(highs)
+    p_highs, p_lows = [], []
+    for i in range(window, n - window):
+        if highs[i] == max(highs[i - window : i + window + 1]):
+            p_highs.append((i, float(highs[i])))
+        if lows[i] == min(lows[i - window : i + window + 1]):
+            p_lows.append((i, float(lows[i])))
+    return p_highs, p_lows
+
+
+def cluster_levels(levels, tol=0.02):
+    if not levels:
+        return []
+    levels = sorted(levels)
+    clusters = [[levels[0]]]
+    for val in levels[1:]:
+        if abs(val - clusters[-1][-1]) / max(clusters[-1][-1], 1e-6) <= tol:
+            clusters[-1].append(val)
+        else:
+            clusters.append([val])
+    ranked = sorted(clusters, key=lambda c: len(c), reverse=True)
+    return [sum(c) / len(c) for c in ranked]
+
+
+def check_trend_reversal_hh_hl(df_1d, lookback_days=126, near_high_pct=5.0):
+    """
+    Detects: Prior pullback/downtrend -> Structure shift to Higher High & Higher Low (HH/HL)
+    -> Currently within `near_high_pct`% of the lookback (6M/9M) high.
+    """
+    if df_1d is None or len(df_1d) < max(lookback_days, 80):
+        return False
+
+    sub = df_1d.tail(lookback_days)
+    highs = sub["High"].values
+    lows = sub["Low"].values
+    close = float(sub["Close"].iloc[-1])
+    period_high = float(sub["High"].max())
+    period_low = float(sub["Low"].min())
+
+    # 1. Must have experienced a meaningful prior pullback/downtrend (>= 10% below period high)
+    if (period_high - period_low) / max(period_high, 1e-6) < 0.10:
+        return False
+
+    # 2. Recent swing pivots show Higher High (HH) and Higher Low (HL)
+    p_highs, p_lows = find_pivots(highs, lows, window=5)
+    if len(p_highs) < 2 or len(p_lows) < 2:
+        return False
+
+    hh = p_highs[-1][1] > p_highs[-2][1]
+    hl = p_lows[-1][1] > p_lows[-2][1]
+    if not (hh and hl):
+        return False
+
+    # 3. Price is above EMA22 and approaching the 6M/9M high
+    ema22 = float(sub["EMA22"].iloc[-1])
+    if close < ema22:
+        return False
+
+    dist_pct = ((period_high - close) / max(period_high, 1e-6)) * 100.0
+    return 0.0 <= dist_pct <= near_high_pct
+
+
 # ==========================================
 # 3. SCREENING EVALUATOR (PRESETS & PRO)
 # ==========================================
+def check_rsi_bounds(df, rsi_rule):
+    """Checks both Min (>=) and Max (<=) RSI bounds if enabled."""
+    if not rsi_rule["enabled"]:
+        return True, 0
+    if df is None or "RSI14" not in df or pd.isna(df["RSI14"].iloc[-1]):
+        return False, 1
+    val = float(df["RSI14"].iloc[-1])
+    if rsi_rule["min"] is not None and val < rsi_rule["min"]:
+        return False, 1
+    if rsi_rule["max"] is not None and val > rsi_rule["max"]:
+        return False, 1
+    return True, 1
+
+
 def evaluate_pro_price_rules(df_1d, price_rules):
     close = df_1d["Close"].iloc[-1]
     active_count = 0
@@ -261,10 +337,17 @@ def evaluate_pro_price_rules(df_1d, price_rules):
         if (abs(p_high - close) / p_high) * 100.0 > r["pct"]:
             return False, active_count
 
+    r = price_rules["trend_reversal"]
+    if r["enabled"]:
+        active_count += 1
+        days = LOOKBACK_DAYS[r["period"]]
+        if not check_trend_reversal_hh_hl(df_1d, lookback_days=days, near_high_pct=r["pct"]):
+            return False, active_count
+
     return True, active_count
 
 
-def evaluate_stock(df_1h, df_1d, df_1w, df_1m, preset_cfg, match_mode, pro_cfg, pro_price_cfg, is_pro_mode):
+def evaluate_stock(df_1h, df_1d, df_1w, df_1m, preset_cfg, match_mode, pro_rsi_cfg, pro_cfg, pro_price_cfg, is_pro_mode):
     if df_1d is None or len(df_1d) < 60:
         return False, ""
 
@@ -278,22 +361,12 @@ def evaluate_stock(df_1h, df_1d, df_1w, df_1m, preset_cfg, match_mode, pro_cfg, 
     if is_pro_mode:
         active_checks = 0
 
-        if pro_cfg["rsi_1h"]["enabled"]:
-            active_checks += 1
-            if df_1h is None or df_1h["RSI14"].iloc[-1] < pro_cfg["rsi_1h"]["val"]:
+        for key, df_tf in [("rsi_1h", df_1h), ("rsi_1d", df_1d), ("rsi_1w", df_1w), ("rsi_1m", df_1m)]:
+            ok, cnt = check_rsi_bounds(df_tf, pro_rsi_cfg[key])
+            active_checks += cnt
+            if not ok:
                 return False, ""
-        if pro_cfg["rsi_1d"]["enabled"]:
-            active_checks += 1
-            if d_last["RSI14"] < pro_cfg["rsi_1d"]["val"]:
-                return False, ""
-        if pro_cfg["rsi_1w"]["enabled"]:
-            active_checks += 1
-            if df_1w is None or df_1w["RSI14"].iloc[-1] < pro_cfg["rsi_1w"]["val"]:
-                return False, ""
-        if pro_cfg["rsi_1m"]["enabled"]:
-            active_checks += 1
-            if df_1m is None or df_1m["RSI14"].iloc[-1] < pro_cfg["rsi_1m"]["val"]:
-                return False, ""
+
         if pro_cfg["stoch_rsi"]["enabled"]:
             active_checks += 1
             if d_last["StochRSI_K"] < pro_cfg["stoch_rsi"]["val"]:
@@ -351,6 +424,11 @@ def evaluate_stock(df_1h, df_1d, df_1w, df_1m, preset_cfg, match_mode, pro_cfg, 
             if rules["adx_min"]["enabled"]:
                 checks.append(d_last["ADX14"] >= rules["adx_min"]["val"])
 
+        elif name == "Trend Reversal (HH/HL)":
+            days = int(rules["lookback_days"]["val"]) if rules["lookback_days"]["enabled"] else 126
+            pct = float(rules["near_pct"]["val"]) if rules["near_pct"]["enabled"] else 5.0
+            checks.append(check_trend_reversal_hh_hl(df_1d, lookback_days=days, near_high_pct=pct))
+
         elif name == "Consolidation Breakout":
             box = df_1d.iloc[-21:-1]
             if rules["box_pct"]["enabled"]:
@@ -398,7 +476,7 @@ def evaluate_stock(df_1h, df_1d, df_1w, df_1m, preset_cfg, match_mode, pro_cfg, 
 
 
 # ==========================================
-# 4. 4-TIMEFRAME STACKED CHART RENDERER (DARK & LIGHT)
+# 4. 4-TIMEFRAME STACKED CHART RENDERER (DARK/LIGHT + S/R)
 # ==========================================
 CHART_PALETTES = {
     "Dark": {
@@ -416,6 +494,8 @@ CHART_PALETTES = {
         "ema50": "#3B82F6",
         "ema200": "#A855F7",
         "vwap": "#06B6D4",
+        "sup": "#22C55E",
+        "res": "#F87171",
     },
     "Light": {
         "bg": "#F8FAFC",
@@ -432,11 +512,20 @@ CHART_PALETTES = {
         "ema50": "#2563EB",
         "ema200": "#9333EA",
         "vwap": "#0891B2",
+        "sup": "#15803D",
+        "res": "#B91C1C",
     },
 }
 
 
-def render_stacked_chart(ticker, df_1h, df_1d, df_1w, df_1m, reason_tag, dpi=100, theme="Dark"):
+def draw_dashed_hline(draw, x0, x1, y, color, dash=6, gap=4):
+    x = x0
+    while x < x1:
+        draw.line([(x, y), (min(x + dash, x1), y)], fill=color, width=1)
+        x += dash + gap
+
+
+def render_stacked_chart(ticker, df_1h, df_1d, df_1w, df_1m, reason_tag, dpi=100, theme="Dark", draw_sr=True):
     pal = CHART_PALETTES.get(theme, CHART_PALETTES["Dark"])
     scale = 1.5 if dpi >= 150 else 1.0
     W, H = int(960 * scale), int(1420 * scale)
@@ -447,14 +536,14 @@ def render_stacked_chart(ticker, df_1h, df_1d, df_1w, df_1m, reason_tag, dpi=100
     cmp_price = df_1d["Close"].iloc[-1]
     header_text = f"{ticker}  |  CMP: Rs.{cmp_price:,.2f}  |  {reason_tag}"
     draw.text((int(20 * scale), int(12 * scale)), header_text, fill=pal["header"], font=font)
+    sr_note = " | S/R: Green=Sup, Red=Res" if draw_sr else ""
     draw.text(
         (int(20 * scale), int(28 * scale)),
-        "Legend: EMA22 (Amber) | EMA50 (Blue) | EMA200 (Purple) | 1H VWAP (Cyan)",
+        f"Legend: EMA22 (Amber) | EMA50 (Blue) | EMA200 (Purple) | 1H VWAP (Cyan){sr_note}",
         fill=pal["axis"],
         font=font,
     )
 
-    # (Title, DataFrame, is_hourly, max_bars, date_format)
     panels = [
         ("1H (Hourly) - Recent Intraday", df_1h, True, 140, "%d %b"),
         ("1D (Daily) - 2 Year Period", df_1d, False, 504, "%b %y"),
@@ -515,7 +604,7 @@ def render_stacked_chart(ticker, df_1h, df_1d, df_1w, df_1m, reason_tag, dpi=100
         step_x = plot_w / max(n, 1)
         candle_w = max(int(step_x * 0.65), 1)
 
-        # X-axis date ticks (5 evenly spaced dates)
+        # X-axis date ticks
         tick_count = min(5, n)
         if tick_count > 1:
             for t in range(tick_count):
@@ -527,6 +616,26 @@ def render_stacked_chart(ticker, df_1h, df_1d, df_1w, df_1m, reason_tag, dpi=100
                 except Exception:
                     lbl = ""
                 draw.text((max(margin_x + 2, tx - int(14 * scale)), chart_y1 + int(4 * scale)), lbl, fill=pal["axis"], font=font)
+
+        # Support & Resistance dashed lines
+        if draw_sr and n >= 20:
+            win = max(3, min(8, n // 25))
+            p_highs, p_lows = find_pivots(df_p["High"].values, df_p["Low"].values, window=win)
+            last_c = float(df_p["Close"].iloc[-1])
+            res_lvls = cluster_levels([v for _, v in p_highs if v >= last_c * 0.98])[:2]
+            sup_lvls = cluster_levels([v for _, v in p_lows if v <= last_c * 1.02])[:2]
+
+            for lvl in res_lvls:
+                if p_min <= lvl <= p_max:
+                    ry = price_to_y(lvl)
+                    draw_dashed_hline(draw, margin_x, W - right_pad, ry, pal["res"])
+                    draw.text((margin_x + 6, max(chart_y0, ry - 11)), f"R {lvl:.1f}", fill=pal["res"], font=font)
+
+            for lvl in sup_lvls:
+                if p_min <= lvl <= p_max:
+                    sy = price_to_y(lvl)
+                    draw_dashed_hline(draw, margin_x, W - right_pad, sy, pal["sup"])
+                    draw.text((margin_x + 6, min(chart_y1 - 11, sy + 2)), f"S {lvl:.1f}", fill=pal["sup"], font=font)
 
         # Candlesticks
         for i, row in df_p.iterrows():
@@ -588,7 +697,7 @@ def main(page: ft.Page):
     stop_flag = [False]
     is_pro_mode = [False]
 
-    # Granular Beginner Presets Config
+    # Beginner Presets Config
     preset_config = {
         "Strong Uptrend": {
             "enabled": True,
@@ -596,6 +705,13 @@ def main(page: ft.Page):
                 "ema_stack": {"enabled": True, "label": "Price > EMA 22 > 50 > 200", "val": None},
                 "rsi_min":   {"enabled": True, "label": "Daily RSI >=", "val": 55.0},
                 "adx_min":   {"enabled": True, "label": "ADX (14) >=", "val": 22.0},
+            },
+        },
+        "Trend Reversal (HH/HL)": {
+            "enabled": False,
+            "rules": {
+                "lookback_days": {"enabled": True, "label": "Lookback Days (126=6M, 189=9M)", "val": 126.0},
+                "near_pct":      {"enabled": True, "label": "Within % of Period High", "val": 5.0},
             },
         },
         "Consolidation Breakout": {
@@ -632,26 +748,36 @@ def main(page: ft.Page):
         },
     }
 
-    # Pro Technical Indicators Config
+    # Pro Multi-Timeframe RSI (Min & Max bounds)
+    pro_rsi_config = {
+        "rsi_1h": {"enabled": False, "label": "1H RSI", "min": 50.0, "max": 100.0},
+        "rsi_1d": {"enabled": True,  "label": "1D RSI", "min": 0.0,  "max": 40.0},
+        "rsi_1w": {"enabled": True,  "label": "1W RSI", "min": 60.0, "max": 100.0},
+        "rsi_1m": {"enabled": True,  "label": "1M RSI", "min": 60.0, "max": 100.0},
+    }
+
+    # Pro Other Technical Indicators
     pro_config = {
-        "rsi_1h":      {"enabled": False, "label": "1H RSI >=", "val": 55.0},
-        "rsi_1d":      {"enabled": True,  "label": "Daily RSI >=", "val": 58.0},
-        "rsi_1w":      {"enabled": True,  "label": "Weekly RSI >=", "val": 55.0},
-        "rsi_1m":      {"enabled": False, "label": "Monthly RSI >=", "val": 55.0},
         "stoch_rsi":   {"enabled": False, "label": "Stoch RSI %K >=", "val": 60.0},
         "stoch_cross": {"enabled": False, "label": "Stoch RSI %K > %D (Bullish)", "val": None},
-        "macd_bull":   {"enabled": True,  "label": "MACD > Signal (Bullish)", "val": None},
+        "macd_bull":   {"enabled": False, "label": "MACD > Signal (Bullish)", "val": None},
         "vwap_1h":     {"enabled": False, "label": "1H Price > VWAP", "val": None},
-        "ema_align":   {"enabled": True,  "label": "EMA Stack (22 > 50 > 200)", "val": None},
+        "ema_align":   {"enabled": False, "label": "EMA Stack (22 > 50 > 200)", "val": None},
         "sma_align":   {"enabled": False, "label": "SMA Stack (20 > 50 > 200)", "val": None},
         "adx_min":     {"enabled": False, "label": "ADX (14) >=", "val": 20.0},
         "vol_mult":    {"enabled": False, "label": "Volume > 20D Avg x", "val": 1.5},
     }
 
-    # Pro Dynamic Lookback Price Rules
+    # Pro Dynamic Lookback Price & Reversal Rules
     pro_price_rules = {
+        "trend_reversal": {
+            "enabled": False,
+            "label": "Downtrend → Uptrend (HH/HL) Near High %",
+            "period": "6M (126D)",
+            "pct": 5.0,
+        },
         "near_high": {
-            "enabled": True,
+            "enabled": False,
             "label": "Close within % BELOW Period High",
             "period": "1Y / 52W (252D)",
             "pct": 5.0,
@@ -682,7 +808,57 @@ def main(page: ft.Page):
         },
     }
 
-    # --- UI Helpers ---
+    # --- UI Builders ---
+    def build_rsi_minmax_row(rsi_dict):
+        def on_check(e):
+            rsi_dict["enabled"] = e.control.value
+
+        def on_min(e):
+            txt = e.control.value.strip()
+            try:
+                rsi_dict["min"] = float(txt) if txt != "" else None
+            except ValueError:
+                pass
+
+        def on_max(e):
+            txt = e.control.value.strip()
+            try:
+                rsi_dict["max"] = float(txt) if txt != "" else None
+            except ValueError:
+                pass
+
+        return ft.Row(
+            [
+                ft.Checkbox(label=rsi_dict["label"], value=rsi_dict["enabled"], on_change=on_check),
+                ft.Row(
+                    [
+                        ft.TextField(
+                            label="Min >=",
+                            value="" if rsi_dict["min"] is None else str(int(rsi_dict["min"])),
+                            width=70,
+                            height=38,
+                            text_size=12,
+                            content_padding=6,
+                            keyboard_type=ft.KeyboardType.NUMBER,
+                            on_change=on_min,
+                        ),
+                        ft.TextField(
+                            label="Max <=",
+                            value="" if rsi_dict["max"] is None else str(int(rsi_dict["max"])),
+                            width=70,
+                            height=38,
+                            text_size=12,
+                            content_padding=6,
+                            keyboard_type=ft.KeyboardType.NUMBER,
+                            on_change=on_max,
+                        ),
+                    ],
+                    spacing=6,
+                ),
+            ],
+            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+        )
+
     def build_rule_row(rule_dict):
         def on_check(e):
             rule_dict["enabled"] = e.control.value
@@ -779,7 +955,7 @@ def main(page: ft.Page):
             ], spacing=4),
         )
 
-    # --- Watchlist, Chart Theme & Pagination Controls ---
+    # --- Watchlist, Chart Theme, S/R Toggle & Pagination ---
     watchlist_dropdown = ft.Dropdown(
         label="Watchlist / Index",
         value="NIFTY 500",
@@ -809,6 +985,8 @@ def main(page: ft.Page):
         width=135,
         text_size=12,
     )
+
+    draw_sr_checkbox = ft.Checkbox(label="Draw Support & Resistance Lines on Chart", value=True)
 
     start_idx_input = ft.TextField(
         label="Start #",
@@ -876,13 +1054,16 @@ def main(page: ft.Page):
         padding=10,
         content=ft.Column(
             controls=(
-                [ft.Text("Pro Technical Indicators", color="#38BDF8", weight=ft.FontWeight.BOLD)]
+                [ft.Text("Multi-Timeframe RSI (Min >= & Max <=)", color="#38BDF8", weight=ft.FontWeight.BOLD)]
+                + [build_rsi_minmax_row(r) for r in pro_rsi_config.values()]
+                + [ft.Divider(color="#1E293B"),
+                   ft.Text("Other Technical Indicators", color="#38BDF8", weight=ft.FontWeight.BOLD)]
                 + [build_rule_row(r) for r in pro_config.values()]
                 + [ft.Divider(color="#1E293B"),
-                   ft.Text("Dynamic High / Low / S&R Rules", color="#38BDF8", weight=ft.FontWeight.BOLD)]
+                   ft.Text("Trend Reversal & High / Low / S&R Rules", color="#38BDF8", weight=ft.FontWeight.BOLD)]
                 + [build_price_rule_row(r) for r in pro_price_rules.values()]
             ),
-            spacing=5,
+            spacing=6,
         ),
     )
 
@@ -1048,6 +1229,7 @@ def main(page: ft.Page):
         is_pro = is_pro_mode[0]
         dpi_val = int(dpi_dropdown.value)
         selected_theme = chart_theme_dropdown.value
+        show_sr = draw_sr_checkbox.value
 
         for i, sym in enumerate(watchlist):
             if stop_flag[0]:
@@ -1067,6 +1249,7 @@ def main(page: ft.Page):
                         None, df_1d, None, None,
                         preset_cfg=preset_config,
                         match_mode=match_mode_radio.value,
+                        pro_rsi_cfg=pro_rsi_config,
                         pro_cfg=pro_config,
                         pro_price_cfg=pro_price_rules,
                         is_pro_mode=False,
@@ -1085,6 +1268,7 @@ def main(page: ft.Page):
                         df_1h, df_1d, df_1w, df_1m,
                         preset_cfg=preset_config,
                         match_mode=match_mode_radio.value,
+                        pro_rsi_cfg=pro_rsi_config,
                         pro_cfg=pro_config,
                         pro_price_cfg=pro_price_rules,
                         is_pro_mode=True,
@@ -1092,7 +1276,8 @@ def main(page: ft.Page):
 
                 if matched:
                     path = render_stacked_chart(
-                        sym, df_1h, df_1d, df_1w, df_1m, tag, dpi=dpi_val, theme=selected_theme
+                        sym, df_1h, df_1d, df_1w, df_1m, tag,
+                        dpi=dpi_val, theme=selected_theme, draw_sr=show_sr
                     )
                     all_screened_charts.append({"ticker": sym, "path": path, "reason": tag})
 
@@ -1149,6 +1334,7 @@ def main(page: ft.Page):
         mode_row,
         ft.Row([watchlist_dropdown]),
         ft.Row([chart_theme_dropdown, dpi_dropdown], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+        draw_sr_checkbox,
         ft.Row([start_idx_input, batch_size_input, next_batch_btn], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
         ft.Row([scan_btn, stop_btn], spacing=8),
         custom_tickers_input,
