@@ -88,7 +88,6 @@ LOOKBACK_DAYS = {
     "1Y / 52W (252D)": 252,
 }
 
-# User-selectable chart plotting durations (label -> max bars to plot)
 CHART_DURATIONS = {
     "1H": {"7D (50)": 50, "15D (100)": 100, "30D (140)": 140, "60D (250)": 250},
     "1D": {"6M (126)": 126, "9M (190)": 190, "1Y (252)": 252, "1.5Y (378)": 378, "2Y (504)": 504},
@@ -177,7 +176,7 @@ def fetch_watchlist(index_name, status_cb=None):
 
 
 # ==========================================
-# 2. DATA, INDICATORS & PIVOT ENGINE
+# 2. DATA, INDICATORS & PATTERN ENGINE
 # ==========================================
 def clean_yf_df(df):
     if df is None or df.empty:
@@ -308,6 +307,54 @@ def check_trend_reversal_hh_hl(df_1d, lookback_days=126, near_high_pct=5.0):
     return 0.0 <= dist_pct <= near_high_pct
 
 
+def check_chartink_200d_base(df_1d, mult=1.05, min_price=90.0, vol_sma_len=50):
+    """
+    Chartink Formula 1:
+    daily close * 1.05 > daily max(200, daily high)
+    AND daily max(30, daily high) <= 30 days ago max(8, daily high)
+    AND daily volume > daily sma(daily volume, 50)
+    AND daily close > 90
+    """
+    if df_1d is None or len(df_1d) < 200:
+        return False
+    close = float(df_1d["Close"].iloc[-1])
+    vol = float(df_1d["Volume"].iloc[-1])
+    max_200_high = float(df_1d["High"].tail(200).max())
+    max_30_high = float(df_1d["High"].tail(30).max())
+    prior_8_high = float(df_1d["High"].iloc[-38:-30].max())
+    vol_sma = float(df_1d["Volume"].tail(int(vol_sma_len)).mean())
+
+    return (
+        (close * mult > max_200_high)
+        and (max_30_high <= prior_8_high)
+        and (vol > vol_sma)
+        and (close > min_price)
+    )
+
+
+def check_chartink_120d_breakout(df_1d, mult=1.05, vol_sma_len=5):
+    """
+    Chartink Formula 2:
+    daily max(5, daily close) > 6 days ago max(120, daily close) * 1.05
+    AND daily volume > daily sma(volume, 5)
+    AND daily close > 1 day ago close
+    """
+    if df_1d is None or len(df_1d) < 126:
+        return False
+    close = float(df_1d["Close"].iloc[-1])
+    prev_close = float(df_1d["Close"].iloc[-2])
+    vol = float(df_1d["Volume"].iloc[-1])
+    max_5_close = float(df_1d["Close"].tail(5).max())
+    prior_120_close = float(df_1d["Close"].iloc[-126:-6].max())
+    vol_sma = float(df_1d["Volume"].tail(int(vol_sma_len)).mean())
+
+    return (
+        (max_5_close > prior_120_close * mult)
+        and (vol > vol_sma)
+        and (close > prev_close)
+    )
+
+
 # ==========================================
 # 3. SCREENING EVALUATOR (PRESETS & PRO)
 # ==========================================
@@ -407,6 +454,14 @@ def evaluate_stock(df_1h, df_1d, df_1w, df_1m, preset_cfg, match_mode, pro_rsi_c
             if not ok:
                 return False, ""
 
+        if pro_cfg["c1_200d_base"]["enabled"]:
+            active_checks += 1
+            if not check_chartink_200d_base(df_1d):
+                return False, ""
+        if pro_cfg["c2_120d_brk"]["enabled"]:
+            active_checks += 1
+            if not check_chartink_120d_breakout(df_1d):
+                return False, ""
         if pro_cfg["stoch_rsi"]["enabled"]:
             active_checks += 1
             if d_last["StochRSI_K"] < pro_cfg["stoch_rsi"]["val"]:
@@ -456,7 +511,18 @@ def evaluate_stock(df_1h, df_1d, df_1w, df_1m, preset_cfg, match_mode, pro_rsi_c
         rules = preset_cfg[name]["rules"]
         checks = []
 
-        if name == "Strong Uptrend":
+        if name == "200D High Base (C1)":
+            mult = float(rules["mult"]["val"]) if rules["mult"]["enabled"] else 1.05
+            min_p = float(rules["min_price"]["val"]) if rules["min_price"]["enabled"] else 0.0
+            v_len = int(rules["vol_sma"]["val"]) if rules["vol_sma"]["enabled"] else 50
+            checks.append(check_chartink_200d_base(df_1d, mult=mult, min_price=min_p, vol_sma_len=v_len))
+
+        elif name == "120D Close Breakout (C2)":
+            mult = float(rules["mult"]["val"]) if rules["mult"]["enabled"] else 1.05
+            v_len = int(rules["vol_sma"]["val"]) if rules["vol_sma"]["enabled"] else 5
+            checks.append(check_chartink_120d_breakout(df_1d, mult=mult, vol_sma_len=v_len))
+
+        elif name == "Strong Uptrend":
             if rules["ema_stack"]["enabled"]:
                 checks.append(close > d_last["EMA22"] > d_last["EMA50"] > d_last["EMA200"])
             if rules["rsi_min"]["enabled"]:
@@ -641,7 +707,6 @@ def render_stacked_chart(ticker, df_1h, df_1d, df_1w, df_1m, reason_tag, dpi=100
             ratio = (price - p_min) / (p_max - p_min)
             return int(chart_y1 - ratio * (chart_y1 - chart_y0))
 
-        # Horizontal price gridlines
         for g in range(4):
             gy = int(chart_y0 + g * (chart_y1 - chart_y0) / 3)
             g_price = p_max - g * (p_max - p_min) / 3
@@ -651,7 +716,6 @@ def render_stacked_chart(ticker, df_1h, df_1d, df_1w, df_1m, reason_tag, dpi=100
         step_x = plot_w / max(n, 1)
         candle_w = max(int(step_x * 0.68), 2 if n <= 260 else 1)
 
-        # X-axis date ticks
         tick_count = min(5, n)
         if tick_count > 1:
             for t in range(tick_count):
@@ -664,7 +728,6 @@ def render_stacked_chart(ticker, df_1h, df_1d, df_1w, df_1m, reason_tag, dpi=100
                     lbl = ""
                 draw.text((max(margin_x + 2, tx - int(14 * scale)), chart_y1 + int(4 * scale)), lbl, fill=pal["axis"], font=font)
 
-        # Support & Resistance dashed lines
         if draw_sr and n >= 20:
             win = max(3, min(8, n // 25))
             p_highs, p_lows = find_pivots(df_p["High"].values, df_p["Low"].values, window=win)
@@ -684,7 +747,6 @@ def render_stacked_chart(ticker, df_1h, df_1d, df_1w, df_1m, reason_tag, dpi=100
                     draw_dashed_hline(draw, margin_x, W - right_pad, sy, pal["sup"])
                     draw.text((margin_x + 6, min(chart_y1 - 11, sy + 2)), f"S {lvl:.1f}", fill=pal["sup"], font=font)
 
-        # Candlesticks
         for i, row in df_p.iterrows():
             cx = int(margin_x + (i + 0.5) * step_x)
             y_open = price_to_y(row["Open"])
@@ -702,7 +764,6 @@ def render_stacked_chart(ticker, df_1h, df_1d, df_1w, df_1m, reason_tag, dpi=100
             else:
                 draw.rectangle([cx - candle_w // 2, top_b, cx + candle_w // 2, bot_b], fill=color)
 
-        # Moving Averages / VWAP
         def draw_series(col_name, color):
             if col_name not in df_p:
                 return
@@ -744,10 +805,25 @@ def main(page: ft.Page):
     stop_flag = [False]
     is_pro_mode = [False]
 
-    # Beginner Presets Config
+    # Beginner Presets Config (Includes both Chartink formulas)
     preset_config = {
-        "Strong Uptrend": {
+        "200D High Base (C1)": {
             "enabled": True,
+            "rules": {
+                "mult":      {"enabled": True, "label": "Close * Mult > 200D High", "val": 1.05},
+                "min_price": {"enabled": True, "label": "Min Close Price (Rs)", "val": 90.0},
+                "vol_sma":   {"enabled": True, "label": "Vol > Vol SMA Days", "val": 50.0},
+            },
+        },
+        "120D Close Breakout (C2)": {
+            "enabled": True,
+            "rules": {
+                "mult":    {"enabled": True, "label": "5D Max > 6D-ago 120D * Mult", "val": 1.05},
+                "vol_sma": {"enabled": True, "label": "Vol > Vol SMA Days", "val": 5.0},
+            },
+        },
+        "Strong Uptrend": {
+            "enabled": False,
             "rules": {
                 "ema_stack": {"enabled": True, "label": "Price > EMA 22 > 50 > 200", "val": None},
                 "rsi_min":   {"enabled": True, "label": "Daily RSI >=", "val": 55.0},
@@ -762,7 +838,7 @@ def main(page: ft.Page):
             },
         },
         "Consolidation Breakout": {
-            "enabled": True,
+            "enabled": False,
             "rules": {
                 "box_pct":   {"enabled": True, "label": "20D Box Range <= %", "val": 10.0},
                 "broke_box": {"enabled": True, "label": "Close > 20D High", "val": None},
@@ -803,16 +879,18 @@ def main(page: ft.Page):
         "rsi_1m": {"enabled": True,  "label": "Monthly (1M) RSI", "min": 60.0, "max": 100.0},
     }
 
-    # Pro Other Technical Indicators
+    # Pro Other Technical Indicators (Includes Chartink C1 & C2 toggles)
     pro_config = {
-        "stoch_rsi":   {"enabled": False, "label": "Stoch RSI %K >=", "val": 60.0},
-        "stoch_cross": {"enabled": False, "label": "Stoch RSI %K > %D", "val": None},
-        "macd_bull":   {"enabled": False, "label": "MACD > Signal (Bullish)", "val": None},
-        "vwap_1h":     {"enabled": False, "label": "1H Price > VWAP", "val": None},
-        "ema_align":   {"enabled": False, "label": "EMA Stack (22>50>200)", "val": None},
-        "sma_align":   {"enabled": False, "label": "SMA Stack (20>50>200)", "val": None},
-        "adx_min":     {"enabled": False, "label": "ADX (14) >=", "val": 20.0},
-        "vol_mult":    {"enabled": False, "label": "Volume > 20D Avg x", "val": 1.5},
+        "c1_200d_base": {"enabled": False, "label": "200D High Base (Chartink C1)", "val": None},
+        "c2_120d_brk":  {"enabled": False, "label": "120D Close Breakout (Chartink C2)", "val": None},
+        "stoch_rsi":    {"enabled": False, "label": "Stoch RSI %K >=", "val": 60.0},
+        "stoch_cross":  {"enabled": False, "label": "Stoch RSI %K > %D", "val": None},
+        "macd_bull":    {"enabled": False, "label": "MACD > Signal (Bullish)", "val": None},
+        "vwap_1h":      {"enabled": False, "label": "1H Price > VWAP", "val": None},
+        "ema_align":    {"enabled": False, "label": "EMA Stack (22>50>200)", "val": None},
+        "sma_align":    {"enabled": False, "label": "SMA Stack (20>50>200)", "val": None},
+        "adx_min":      {"enabled": False, "label": "ADX (14) >=", "val": 20.0},
+        "vol_mult":     {"enabled": False, "label": "Volume > 20D Avg x", "val": 1.5},
     }
 
     # Pro Dynamic Lookback Price & Reversal Rules
@@ -1005,7 +1083,7 @@ def main(page: ft.Page):
             ], spacing=4),
         )
 
-    # --- Watchlist, Chart Theme, Durations & Pagination (All Portrait-Safe) ---
+    # --- Watchlist, Chart Theme, Durations & Pagination ---
     watchlist_dropdown = ft.Dropdown(
         label="Watchlist / Index",
         value="NIFTY 500",
@@ -1036,7 +1114,6 @@ def main(page: ft.Page):
         text_size=12,
     )
 
-    # Chart Duration Selectors
     dd_dur_1h = ft.Dropdown(
         label="1H Duration",
         value="15D (100)",
@@ -1124,7 +1201,6 @@ def main(page: ft.Page):
         height=44,
     )
 
-    # Stacked vertically so it never clips in Portrait mode
     match_mode_radio = ft.RadioGroup(
         value="ANY",
         content=ft.Column([
@@ -1149,7 +1225,7 @@ def main(page: ft.Page):
                 [ft.Text("Multi-Timeframe RSI (Min >= & Max <=)", color="#38BDF8", weight=ft.FontWeight.BOLD, size=13)]
                 + [build_rsi_minmax_row(r) for r in pro_rsi_config.values()]
                 + [ft.Divider(color="#1E293B"),
-                   ft.Text("Other Technical Indicators", color="#38BDF8", weight=ft.FontWeight.BOLD, size=13)]
+                   ft.Text("Chartink & Technical Indicators", color="#38BDF8", weight=ft.FontWeight.BOLD, size=13)]
                 + [build_rule_row(r) for r in pro_config.values()]
                 + [ft.Divider(color="#1E293B"),
                    ft.Text("Trend Reversal & High / Low / S&R", color="#38BDF8", weight=ft.FontWeight.BOLD, size=13)]
