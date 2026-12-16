@@ -308,13 +308,6 @@ def check_trend_reversal_hh_hl(df_1d, lookback_days=126, near_high_pct=5.0):
 
 
 def check_chartink_200d_base(df_1d, mult=1.05, min_price=90.0, vol_sma_len=50):
-    """
-    Chartink Formula 1:
-    daily close * 1.05 > daily max(200, daily high)
-    AND daily max(30, daily high) <= 30 days ago max(8, daily high)
-    AND daily volume > daily sma(daily volume, 50)
-    AND daily close > 90
-    """
     if df_1d is None or len(df_1d) < 200:
         return False
     close = float(df_1d["Close"].iloc[-1])
@@ -333,12 +326,6 @@ def check_chartink_200d_base(df_1d, mult=1.05, min_price=90.0, vol_sma_len=50):
 
 
 def check_chartink_120d_breakout(df_1d, mult=1.05, vol_sma_len=5):
-    """
-    Chartink Formula 2:
-    daily max(5, daily close) > 6 days ago max(120, daily close) * 1.05
-    AND daily volume > daily sma(volume, 5)
-    AND daily close > 1 day ago close
-    """
     if df_1d is None or len(df_1d) < 126:
         return False
     close = float(df_1d["Close"].iloc[-1])
@@ -402,6 +389,15 @@ def evaluate_pro_price_rules(df_1d, price_rules):
         if not (0 <= dist <= r["pct"]):
             return False, active_count
 
+    r = price_rules["below_low"]
+    if r["enabled"]:
+        active_count += 1
+        days = LOOKBACK_DAYS[r["period"]]
+        prior_low = df_1d["Low"].iloc[-(days + 1):-1].min()
+        pct_below = ((prior_low - close) / prior_low) * 100.0
+        if not (0 < pct_below <= r["pct"]):
+            return False, active_count
+
     r = price_rules["near_support"]
     if r["enabled"]:
         active_count += 1
@@ -434,7 +430,7 @@ def evaluate_pro_price_rules(df_1d, price_rules):
     return True, active_count
 
 
-def evaluate_stock(df_1h, df_1d, df_1w, df_1m, preset_cfg, match_mode, pro_rsi_cfg, pro_cfg, pro_price_cfg, is_pro_mode):
+def evaluate_stock(df_1h, df_1d, df_1w, df_1m, preset_cfg, match_mode, pro_rsi_cfg, pro_ma_cfg, pro_cfg, pro_price_cfg, is_pro_mode):
     if df_1d is None or len(df_1d) < 60:
         return False, ""
 
@@ -444,6 +440,7 @@ def evaluate_stock(df_1h, df_1d, df_1w, df_1m, preset_cfg, match_mode, pro_rsi_c
     vol = d_last["Volume"]
     avg_vol = df_1d["Volume"].tail(20).mean()
     high_52w = df_1d["High"].tail(252).max()
+    low_52w = df_1d["Low"].tail(252).min()
 
     if is_pro_mode:
         active_checks = 0
@@ -453,6 +450,22 @@ def evaluate_stock(df_1h, df_1d, df_1w, df_1m, preset_cfg, match_mode, pro_rsi_c
             active_checks += cnt
             if not ok:
                 return False, ""
+
+        ma_cols = {
+            "ema22": "EMA22", "ema50": "EMA50", "ema200": "EMA200",
+            "sma20": "SMA20", "sma50": "SMA50", "sma200": "SMA200",
+        }
+        for key, col in ma_cols.items():
+            rule = pro_ma_cfg[key]
+            if rule["enabled"]:
+                active_checks += 1
+                ma_val = d_last[col]
+                if pd.isna(ma_val):
+                    return False, ""
+                if rule["op"] == "Above (>)" and not (close > ma_val):
+                    return False, ""
+                if rule["op"] == "Below (<)" and not (close < ma_val):
+                    return False, ""
 
         if pro_cfg["c1_200d_base"]["enabled"]:
             active_checks += 1
@@ -474,17 +487,13 @@ def evaluate_stock(df_1h, df_1d, df_1w, df_1m, preset_cfg, match_mode, pro_rsi_c
             active_checks += 1
             if d_last["MACD_Hist"] <= 0:
                 return False, ""
+        if pro_cfg["macd_bear"]["enabled"]:
+            active_checks += 1
+            if d_last["MACD_Hist"] >= 0:
+                return False, ""
         if pro_cfg["vwap_1h"]["enabled"]:
             active_checks += 1
             if df_1h is None or df_1h["Close"].iloc[-1] < df_1h["VWAP"].iloc[-1]:
-                return False, ""
-        if pro_cfg["ema_align"]["enabled"]:
-            active_checks += 1
-            if not (close > d_last["EMA22"] > d_last["EMA50"] > d_last["EMA200"]):
-                return False, ""
-        if pro_cfg["sma_align"]["enabled"]:
-            active_checks += 1
-            if not (close > d_last["SMA20"] > d_last["SMA50"] > d_last["SMA200"]):
                 return False, ""
         if pro_cfg["adx_min"]["enabled"]:
             active_checks += 1
@@ -573,6 +582,30 @@ def evaluate_stock(df_1h, df_1d, df_1w, df_1m, preset_cfg, match_mode, pro_rsi_c
             if rules["above_ema"]["enabled"]:
                 checks.append(close > d_last["EMA22"])
 
+        elif name == "Strong Downtrend (Bearish)":
+            if rules["ema_stack"]["enabled"]:
+                checks.append(close < d_last["EMA22"] < d_last["EMA50"] < d_last["EMA200"])
+            if rules["rsi_max"]["enabled"]:
+                checks.append(d_last["RSI14"] <= rules["rsi_max"]["val"])
+            if rules["adx_min"]["enabled"]:
+                checks.append(d_last["ADX14"] >= rules["adx_min"]["val"])
+
+        elif name == "Support Breakdown (Bearish)":
+            box = df_1d.iloc[-21:-1]
+            if rules["broke_low"]["enabled"]:
+                checks.append(close < box["Low"].min())
+            if rules["vol_mult"]["enabled"]:
+                checks.append(vol > (rules["vol_mult"]["val"] * avg_vol))
+
+        elif name == "About to Breakdown (Bearish)":
+            if rules["near_52w_low"]["enabled"]:
+                checks.append(((close - low_52w) / max(low_52w, 1e-6)) * 100.0 <= rules["near_52w_low"]["val"])
+            if rules["tight_5d"]["enabled"]:
+                r5 = df_1d.tail(5)
+                checks.append(((r5["High"].max() - r5["Low"].min()) / r5["Low"].min()) * 100.0 <= rules["tight_5d"]["val"])
+            if rules["below_ema"]["enabled"]:
+                checks.append(close < d_last["EMA22"])
+
         if checks and all(checks):
             matched_tags.append(name)
 
@@ -586,40 +619,16 @@ def evaluate_stock(df_1h, df_1d, df_1w, df_1m, preset_cfg, match_mode, pro_rsi_c
 # ==========================================
 CHART_PALETTES = {
     "Dark": {
-        "bg": "#0B0F19",
-        "panel": "#0F172A",
-        "border": "#1E293B",
-        "grid": "#1E293B",
-        "header": "#38BDF8",
-        "text": "#E2E8F0",
-        "axis": "#94A3B8",
-        "muted": "#64748B",
-        "up": "#10B981",
-        "down": "#EF4444",
-        "ema22": "#F59E0B",
-        "ema50": "#3B82F6",
-        "ema200": "#A855F7",
-        "vwap": "#06B6D4",
-        "sup": "#22C55E",
-        "res": "#F87171",
+        "bg": "#0B0F19", "panel": "#0F172A", "border": "#1E293B", "grid": "#1E293B",
+        "header": "#38BDF8", "text": "#E2E8F0", "axis": "#94A3B8", "muted": "#64748B",
+        "up": "#10B981", "down": "#EF4444", "ema22": "#F59E0B", "ema50": "#3B82F6",
+        "ema200": "#A855F7", "vwap": "#06B6D4", "sup": "#22C55E", "res": "#F87171",
     },
     "Light": {
-        "bg": "#F8FAFC",
-        "panel": "#FFFFFF",
-        "border": "#CBD5E1",
-        "grid": "#E2E8F0",
-        "header": "#0369A1",
-        "text": "#0F172A",
-        "axis": "#475569",
-        "muted": "#64748B",
-        "up": "#16A34A",
-        "down": "#DC2626",
-        "ema22": "#D97706",
-        "ema50": "#2563EB",
-        "ema200": "#9333EA",
-        "vwap": "#0891B2",
-        "sup": "#15803D",
-        "res": "#B91C1C",
+        "bg": "#F8FAFC", "panel": "#FFFFFF", "border": "#CBD5E1", "grid": "#E2E8F0",
+        "header": "#0369A1", "text": "#0F172A", "axis": "#475569", "muted": "#64748B",
+        "up": "#16A34A", "down": "#DC2626", "ema22": "#D97706", "ema50": "#2563EB",
+        "ema200": "#9333EA", "vwap": "#0891B2", "sup": "#15803D", "res": "#B91C1C",
     },
 }
 
@@ -634,10 +643,8 @@ def draw_dashed_hline(draw, x0, x1, y, color, dash=6, gap=4):
 def render_stacked_chart(ticker, df_1h, df_1d, df_1w, df_1m, reason_tag, dpi=100, theme="Dark", draw_sr=True, dur_cfg=None):
     pal = CHART_PALETTES.get(theme, CHART_PALETTES["Dark"])
     dur_cfg = dur_cfg or {
-        "1H": ("15D (100)", 100),
-        "1D": ("9M (190)", 190),
-        "1W": ("5Y (260)", 260),
-        "1M": ("15Y (180)", 180),
+        "1H": ("15D (100)", 100), "1D": ("9M (190)", 190),
+        "1W": ("5Y (260)", 260), "1M": ("15Y (180)", 180),
     }
 
     scale = 1.5 if dpi >= 150 else 1.0
@@ -789,7 +796,7 @@ def render_stacked_chart(ticker, df_1h, df_1d, df_1w, df_1m, reason_tag, dpi=100
 
 
 # ==========================================
-# 5. FLET 1.0 ANDROID UI (PORTRAIT-OPTIMIZED)
+# 5. FLET 1.0 ANDROID UI (PORTRAIT-SAFE WRAPPING)
 # ==========================================
 def main(page: ft.Page):
     page.title = "NSE Trending Screener"
@@ -805,10 +812,23 @@ def main(page: ft.Page):
     stop_flag = [False]
     is_pro_mode = [False]
 
-    # Beginner Presets Config (Includes both Chartink formulas)
+    # Helper: Checkbox with auto-wrapping text so it NEVER clips in portrait mode
+    def wrap_checkbox(label, value, on_change, size=12, weight=None):
+        cb = ft.Checkbox(value=value, on_change=on_change)
+        return ft.Row(
+            [
+                cb,
+                ft.Text(label, size=size, weight=weight, expand=True),
+            ],
+            spacing=2,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        ), cb
+
+    # Presets Config
     preset_config = {
         "200D High Base (C1)": {
             "enabled": True,
+            "desc": "Tight 30D base near 200D high with Vol > 50D SMA & Price > Rs 90.",
             "rules": {
                 "mult":      {"enabled": True, "label": "Close * Mult > 200D High", "val": 1.05},
                 "min_price": {"enabled": True, "label": "Min Close Price (Rs)", "val": 90.0},
@@ -817,6 +837,7 @@ def main(page: ft.Page):
         },
         "120D Close Breakout (C2)": {
             "enabled": True,
+            "desc": "5D max close > 5% above prior 120D close, green day & Vol > 5D SMA.",
             "rules": {
                 "mult":    {"enabled": True, "label": "5D Max > 6D-ago 120D * Mult", "val": 1.05},
                 "vol_sma": {"enabled": True, "label": "Vol > Vol SMA Days", "val": 5.0},
@@ -824,6 +845,7 @@ def main(page: ft.Page):
         },
         "Strong Uptrend": {
             "enabled": False,
+            "desc": "Bullish EMA stack (22>50>200) with strong Daily RSI & ADX.",
             "rules": {
                 "ema_stack": {"enabled": True, "label": "Price > EMA 22 > 50 > 200", "val": None},
                 "rsi_min":   {"enabled": True, "label": "Daily RSI >=", "val": 55.0},
@@ -832,6 +854,7 @@ def main(page: ft.Page):
         },
         "Trend Reversal (HH/HL)": {
             "enabled": False,
+            "desc": "Prior dip -> Higher High & Higher Low above EMA 22, near 6M/9M high.",
             "rules": {
                 "lookback_days": {"enabled": True, "label": "Lookback (126=6M, 189=9M)", "val": 126.0},
                 "near_pct":      {"enabled": True, "label": "Within % of Period High", "val": 5.0},
@@ -839,6 +862,7 @@ def main(page: ft.Page):
         },
         "Consolidation Breakout": {
             "enabled": False,
+            "desc": "Breaks above a tight 20D price box with volume surge.",
             "rules": {
                 "box_pct":   {"enabled": True, "label": "20D Box Range <= %", "val": 10.0},
                 "broke_box": {"enabled": True, "label": "Close > 20D High", "val": None},
@@ -847,6 +871,7 @@ def main(page: ft.Page):
         },
         "Near Support (Pullback)": {
             "enabled": False,
+            "desc": "Uptrend (>EMA 200) pulling back near EMA 22/50 with cooled RSI.",
             "rules": {
                 "above_200": {"enabled": True, "label": "Close > EMA 200", "val": None},
                 "near_ema":  {"enabled": True, "label": "Within % of EMA 22/50", "val": 2.5},
@@ -855,6 +880,7 @@ def main(page: ft.Page):
         },
         "About to Breakout": {
             "enabled": False,
+            "desc": "Coiled in a tight 5D range just below 52W high & above EMA 22.",
             "rules": {
                 "near_52w":  {"enabled": True, "label": "Within % of 52W High", "val": 4.5},
                 "tight_5d":  {"enabled": True, "label": "5D Tight Range <= %", "val": 5.0},
@@ -863,10 +889,37 @@ def main(page: ft.Page):
         },
         "Fresh Momentum": {
             "enabled": False,
+            "desc": "Strong single-day gain with 2x volume above EMA 22.",
             "rules": {
                 "min_gain":  {"enabled": True, "label": "Today's Gain >= %", "val": 3.5},
                 "vol_mult":  {"enabled": True, "label": "Volume > 20D Avg x", "val": 2.0},
                 "above_ema": {"enabled": True, "label": "Price > EMA 22", "val": None},
+            },
+        },
+        "Strong Downtrend (Bearish)": {
+            "enabled": False,
+            "desc": "Bearish EMA stack (Price < 22 < 50 < 200) with weak RSI & strong ADX.",
+            "rules": {
+                "ema_stack": {"enabled": True, "label": "Price < EMA 22 < 50 < 200", "val": None},
+                "rsi_max":   {"enabled": True, "label": "Daily RSI <=", "val": 45.0},
+                "adx_min":   {"enabled": True, "label": "ADX (14) >=", "val": 22.0},
+            },
+        },
+        "Support Breakdown (Bearish)": {
+            "enabled": False,
+            "desc": "Closes below prior 20-day support low with heavy selling volume.",
+            "rules": {
+                "broke_low": {"enabled": True, "label": "Close < 20D Low", "val": None},
+                "vol_mult":  {"enabled": True, "label": "Volume > 20D Avg x", "val": 1.5},
+            },
+        },
+        "About to Breakdown (Bearish)": {
+            "enabled": False,
+            "desc": "Hovering near 52W low in a tight 5D range below EMA 22.",
+            "rules": {
+                "near_52w_low": {"enabled": True, "label": "Within % of 52W Low", "val": 4.5},
+                "tight_5d":     {"enabled": True, "label": "5D Tight Range <= %", "val": 5.0},
+                "below_ema":    {"enabled": True, "label": "Price < EMA 22", "val": None},
             },
         },
     }
@@ -879,16 +932,25 @@ def main(page: ft.Page):
         "rsi_1m": {"enabled": True,  "label": "Monthly (1M) RSI", "min": 60.0, "max": 100.0},
     }
 
-    # Pro Other Technical Indicators (Includes Chartink C1 & C2 toggles)
+    # Pro Flexible Individual EMA / SMA Checks
+    pro_ma_config = {
+        "ema22":  {"enabled": False, "label": "Price vs EMA 22",  "op": "Below (<)"},
+        "ema50":  {"enabled": False, "label": "Price vs EMA 50",  "op": "Above (>)"},
+        "ema200": {"enabled": False, "label": "Price vs EMA 200", "op": "Above (>)"},
+        "sma20":  {"enabled": False, "label": "Price vs SMA 20",  "op": "Above (>)"},
+        "sma50":  {"enabled": False, "label": "Price vs SMA 50",  "op": "Above (>)"},
+        "sma200": {"enabled": False, "label": "Price vs SMA 200", "op": "Above (>)"},
+    }
+
+    # Pro Other Technical Indicators
     pro_config = {
-        "c1_200d_base": {"enabled": False, "label": "200D High Base (Chartink C1)", "val": None},
-        "c2_120d_brk":  {"enabled": False, "label": "120D Close Breakout (Chartink C2)", "val": None},
+        "c1_200d_base": {"enabled": False, "label": "200D High Base (C1)", "val": None},
+        "c2_120d_brk":  {"enabled": False, "label": "120D Close Breakout (C2)", "val": None},
         "stoch_rsi":    {"enabled": False, "label": "Stoch RSI %K >=", "val": 60.0},
         "stoch_cross":  {"enabled": False, "label": "Stoch RSI %K > %D", "val": None},
         "macd_bull":    {"enabled": False, "label": "MACD > Signal (Bullish)", "val": None},
+        "macd_bear":    {"enabled": False, "label": "MACD < Signal (Bearish)", "val": None},
         "vwap_1h":      {"enabled": False, "label": "1H Price > VWAP", "val": None},
-        "ema_align":    {"enabled": False, "label": "EMA Stack (22>50>200)", "val": None},
-        "sma_align":    {"enabled": False, "label": "SMA Stack (20>50>200)", "val": None},
         "adx_min":      {"enabled": False, "label": "ADX (14) >=", "val": 20.0},
         "vol_mult":     {"enabled": False, "label": "Volume > 20D Avg x", "val": 1.5},
     }
@@ -897,7 +959,7 @@ def main(page: ft.Page):
     pro_price_rules = {
         "trend_reversal": {
             "enabled": False,
-            "label": "Downtrend → Uptrend (HH/HL) Near High %",
+            "label": "Downtrend -> Uptrend (HH/HL) Near High %",
             "period": "6M (126D)",
             "pct": 5.0,
         },
@@ -918,6 +980,12 @@ def main(page: ft.Page):
             "label": "Close within % ABOVE Period Low",
             "period": "3M (63D)",
             "pct": 5.0,
+        },
+        "below_low": {
+            "enabled": False,
+            "label": "Breakdown % BELOW Prior Period Low",
+            "period": "3M (63D)",
+            "pct": 2.0,
         },
         "near_support": {
             "enabled": False,
@@ -952,44 +1020,56 @@ def main(page: ft.Page):
             except ValueError:
                 pass
 
+        cb_row, _ = wrap_checkbox(rsi_dict["label"], rsi_dict["enabled"], on_check, size=12)
         return ft.Container(
             bgcolor="#0F172A",
             border_radius=6,
             padding=6,
             content=ft.Column([
-                ft.Checkbox(label=rsi_dict["label"], value=rsi_dict["enabled"], on_change=on_check),
+                cb_row,
                 ft.Row([
                     ft.TextField(
                         label="Min >=",
                         value="" if rsi_dict["min"] is None else str(int(rsi_dict["min"])),
-                        expand=True,
-                        height=38,
-                        text_size=12,
-                        content_padding=6,
-                        keyboard_type=ft.KeyboardType.NUMBER,
-                        on_change=on_min,
+                        expand=True, height=38, text_size=12, content_padding=6,
+                        keyboard_type=ft.KeyboardType.NUMBER, on_change=on_min,
                     ),
                     ft.TextField(
                         label="Max <=",
                         value="" if rsi_dict["max"] is None else str(int(rsi_dict["max"])),
-                        expand=True,
-                        height=38,
-                        text_size=12,
-                        content_padding=6,
-                        keyboard_type=ft.KeyboardType.NUMBER,
-                        on_change=on_max,
+                        expand=True, height=38, text_size=12, content_padding=6,
+                        keyboard_type=ft.KeyboardType.NUMBER, on_change=on_max,
                     ),
                 ], spacing=8),
             ], spacing=4),
         )
 
+    def build_ma_flex_row(ma_dict):
+        def on_check(e):
+            ma_dict["enabled"] = e.control.value
+
+        def on_op(e):
+            ma_dict["op"] = e.control.value
+
+        cb_row, _ = wrap_checkbox(ma_dict["label"], ma_dict["enabled"], on_check, size=12)
+        return ft.Row([
+            ft.Container(content=cb_row, expand=True),
+            ft.Dropdown(
+                value=ma_dict["op"],
+                options=[ft.dropdown.Option("Above (>)"), ft.dropdown.Option("Below (<)")],
+                width=112,
+                text_size=11,
+                on_select=on_op,
+            ),
+        ], spacing=4, vertical_alignment=ft.CrossAxisAlignment.CENTER)
+
     def build_rule_row(rule_dict):
         def on_check(e):
             rule_dict["enabled"] = e.control.value
 
-        cb = ft.Checkbox(label=rule_dict["label"], value=rule_dict["enabled"], on_change=on_check)
+        cb_row, _ = wrap_checkbox(rule_dict["label"], rule_dict["enabled"], on_check, size=12)
         if rule_dict["val"] is None:
-            return cb
+            return cb_row
 
         def on_num(e):
             try:
@@ -998,17 +1078,13 @@ def main(page: ft.Page):
                 pass
 
         return ft.Row([
-            ft.Container(content=cb, expand=True),
+            ft.Container(content=cb_row, expand=True),
             ft.TextField(
                 value=str(rule_dict["val"]),
-                width=68,
-                height=36,
-                text_size=12,
-                content_padding=6,
-                keyboard_type=ft.KeyboardType.NUMBER,
-                on_change=on_num,
+                width=64, height=36, text_size=12, content_padding=6,
+                keyboard_type=ft.KeyboardType.NUMBER, on_change=on_num,
             ),
-        ], spacing=6)
+        ], spacing=4, vertical_alignment=ft.CrossAxisAlignment.CENTER)
 
     def build_preset_card(name):
         p_data = preset_config[name]
@@ -1025,21 +1101,23 @@ def main(page: ft.Page):
             rules_col.visible = not rules_col.visible
             page.update()
 
+        is_bear = "(Bearish)" in name
+        border_col = "#7F1D1D" if is_bear else "#1E293B"
+        cb_row, _ = wrap_checkbox(name, p_data["enabled"], toggle_preset, size=13, weight=ft.FontWeight.W_600)
+
         return ft.Container(
             bgcolor="#111827",
-            border=ft.Border.all(1, "#1E293B"),
+            border=ft.Border.all(1, border_col),
             border_radius=8,
             padding=8,
             content=ft.Column([
                 ft.Row([
-                    ft.Container(
-                        content=ft.Checkbox(label=name, value=p_data["enabled"], on_change=toggle_preset),
-                        expand=True,
-                    ),
+                    ft.Container(content=cb_row, expand=True),
                     ft.IconButton(icon=ft.Icons.TUNE, icon_size=18, tooltip="Adjust sub-rules", on_click=toggle_expand),
-                ]),
+                ], vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                ft.Text(p_data["desc"], size=11, color="#94A3B8"),
                 rules_col,
-            ], spacing=4),
+            ], spacing=3),
         )
 
     def build_price_rule_row(rule_dict):
@@ -1055,29 +1133,24 @@ def main(page: ft.Page):
             except ValueError:
                 pass
 
+        cb_row, _ = wrap_checkbox(rule_dict["label"], rule_dict["enabled"], on_check, size=12)
         return ft.Container(
             bgcolor="#0F172A",
             border_radius=6,
             padding=6,
             content=ft.Column([
-                ft.Checkbox(label=rule_dict["label"], value=rule_dict["enabled"], on_change=on_check),
+                cb_row,
                 ft.Row([
                     ft.Dropdown(
                         value=rule_dict["period"],
                         options=[ft.dropdown.Option(k) for k in LOOKBACK_DAYS.keys()],
-                        expand=True,
-                        text_size=12,
-                        on_select=on_period,
+                        expand=True, text_size=12, on_select=on_period,
                     ),
                     ft.TextField(
                         label="%",
                         value=str(rule_dict["pct"]),
-                        width=70,
-                        height=40,
-                        text_size=12,
-                        content_padding=6,
-                        keyboard_type=ft.KeyboardType.NUMBER,
-                        on_change=on_pct,
+                        width=68, height=40, text_size=12, content_padding=6,
+                        keyboard_type=ft.KeyboardType.NUMBER, on_change=on_pct,
                     ),
                 ], spacing=8),
             ], spacing=4),
@@ -1088,8 +1161,7 @@ def main(page: ft.Page):
         label="Watchlist / Index",
         value="NIFTY 500",
         options=[ft.dropdown.Option(k) for k in INDEX_URLS.keys()],
-        expand=True,
-        text_size=12,
+        expand=True, text_size=12,
     )
 
     chart_theme_dropdown = ft.Dropdown(
@@ -1099,8 +1171,7 @@ def main(page: ft.Page):
             ft.dropdown.Option("Dark", "Dark (Night)"),
             ft.dropdown.Option("Light", "Light (Day)"),
         ],
-        expand=True,
-        text_size=12,
+        expand=True, text_size=12,
     )
 
     dpi_dropdown = ft.Dropdown(
@@ -1110,40 +1181,15 @@ def main(page: ft.Page):
             ft.dropdown.Option("100", "Fast (100)"),
             ft.dropdown.Option("150", "HD (150)"),
         ],
-        expand=True,
-        text_size=12,
+        expand=True, text_size=12,
     )
 
-    dd_dur_1h = ft.Dropdown(
-        label="1H Duration",
-        value="15D (100)",
-        options=[ft.dropdown.Option(k) for k in CHART_DURATIONS["1H"].keys()],
-        expand=True,
-        text_size=12,
-    )
-    dd_dur_1d = ft.Dropdown(
-        label="1D Duration",
-        value="9M (190)",
-        options=[ft.dropdown.Option(k) for k in CHART_DURATIONS["1D"].keys()],
-        expand=True,
-        text_size=12,
-    )
-    dd_dur_1w = ft.Dropdown(
-        label="1W Duration",
-        value="5Y (260)",
-        options=[ft.dropdown.Option(k) for k in CHART_DURATIONS["1W"].keys()],
-        expand=True,
-        text_size=12,
-    )
-    dd_dur_1m = ft.Dropdown(
-        label="1M Duration",
-        value="15Y (180)",
-        options=[ft.dropdown.Option(k) for k in CHART_DURATIONS["1M"].keys()],
-        expand=True,
-        text_size=12,
-    )
+    dd_dur_1h = ft.Dropdown(label="1H Duration", value="15D (100)", options=[ft.dropdown.Option(k) for k in CHART_DURATIONS["1H"].keys()], expand=True, text_size=12)
+    dd_dur_1d = ft.Dropdown(label="1D Duration", value="9M (190)", options=[ft.dropdown.Option(k) for k in CHART_DURATIONS["1D"].keys()], expand=True, text_size=12)
+    dd_dur_1w = ft.Dropdown(label="1W Duration", value="5Y (260)", options=[ft.dropdown.Option(k) for k in CHART_DURATIONS["1W"].keys()], expand=True, text_size=12)
+    dd_dur_1m = ft.Dropdown(label="1M Duration", value="15Y (180)", options=[ft.dropdown.Option(k) for k in CHART_DURATIONS["1M"].keys()], expand=True, text_size=12)
 
-    draw_sr_checkbox = ft.Checkbox(label="Draw Support & Resistance Lines", value=True)
+    draw_sr_row, draw_sr_checkbox = wrap_checkbox("Draw Support & Resistance Lines", True, None, size=12)
 
     chart_settings_tile = ft.ExpansionTile(
         title=ft.Text("Chart Durations & S/R Settings", size=13, weight=ft.FontWeight.W_600),
@@ -1152,29 +1198,12 @@ def main(page: ft.Page):
             ft.Row([dd_dur_1h, dd_dur_1d], spacing=8),
             ft.Container(height=6),
             ft.Row([dd_dur_1w, dd_dur_1m], spacing=8),
-            draw_sr_checkbox,
+            draw_sr_row,
         ],
     )
 
-    start_idx_input = ft.TextField(
-        label="Start #",
-        value="1",
-        expand=True,
-        height=42,
-        text_size=12,
-        content_padding=6,
-        keyboard_type=ft.KeyboardType.NUMBER,
-    )
-
-    batch_size_input = ft.TextField(
-        label="Batch Size",
-        value="50",
-        expand=True,
-        height=42,
-        text_size=12,
-        content_padding=6,
-        keyboard_type=ft.KeyboardType.NUMBER,
-    )
+    start_idx_input = ft.TextField(label="Start #", value="1", expand=True, height=42, text_size=12, content_padding=6, keyboard_type=ft.KeyboardType.NUMBER)
+    batch_size_input = ft.TextField(label="Batch Size", value="50", expand=True, height=42, text_size=12, content_padding=6, keyboard_type=ft.KeyboardType.NUMBER)
 
     def advance_batch(e):
         try:
@@ -1186,26 +1215,14 @@ def main(page: ft.Page):
         except ValueError:
             pass
 
-    next_batch_btn = ft.Button(
-        "NEXT",
-        on_click=advance_batch,
-        bgcolor="#475569",
-        color="white",
-        height=42,
-    )
-
-    custom_tickers_input = ft.TextField(
-        label="Custom Tickers (optional, e.g. HAL, TCS)",
-        hint_text="Leave blank to scan selected index",
-        text_size=12,
-        height=44,
-    )
+    next_batch_btn = ft.Button("NEXT", on_click=advance_batch, bgcolor="#475569", color="white", height=42)
+    custom_tickers_input = ft.TextField(label="Custom Tickers (e.g. HAL, TCS)", hint_text="Leave blank to scan index", text_size=12, height=44)
 
     match_mode_radio = ft.RadioGroup(
         value="ANY",
         content=ft.Column([
-            ft.Radio(value="ANY", label="Match ANY checked preset (OR)"),
-            ft.Radio(value="ALL", label="Match ALL checked presets (AND)"),
+            ft.Radio(value="ANY", label="Match ANY preset (OR)"),
+            ft.Radio(value="ALL", label="Match ALL presets (AND)"),
         ], spacing=0),
     )
 
@@ -1225,10 +1242,14 @@ def main(page: ft.Page):
                 [ft.Text("Multi-Timeframe RSI (Min >= & Max <=)", color="#38BDF8", weight=ft.FontWeight.BOLD, size=13)]
                 + [build_rsi_minmax_row(r) for r in pro_rsi_config.values()]
                 + [ft.Divider(color="#1E293B"),
+                   ft.Text("Flexible Moving Averages (Above / Below)", color="#38BDF8", weight=ft.FontWeight.BOLD, size=13),
+                   ft.Text("Example: Below EMA 22 + Above EMA 50 & 200", size=11, color="#94A3B8")]
+                + [build_ma_flex_row(r) for r in pro_ma_config.values()]
+                + [ft.Divider(color="#1E293B"),
                    ft.Text("Chartink & Technical Indicators", color="#38BDF8", weight=ft.FontWeight.BOLD, size=13)]
                 + [build_rule_row(r) for r in pro_config.values()]
                 + [ft.Divider(color="#1E293B"),
-                   ft.Text("Trend Reversal & High / Low / S&R", color="#38BDF8", weight=ft.FontWeight.BOLD, size=13)]
+                   ft.Text("Breakout / Breakdown / S&R Rules", color="#38BDF8", weight=ft.FontWeight.BOLD, size=13)]
                 + [build_price_rule_row(r) for r in pro_price_rules.values()]
             ),
             spacing=6,
@@ -1243,22 +1264,8 @@ def main(page: ft.Page):
         pro_mode_btn.bgcolor = "#0284C7" if pro_selected else "#1E293B"
         page.update()
 
-    beginner_mode_btn = ft.Button(
-        "PRESETS",
-        bgcolor="#0284C7",
-        color="white",
-        expand=True,
-        height=40,
-        on_click=lambda e: set_mode(False),
-    )
-    pro_mode_btn = ft.Button(
-        "PRO CUSTOM",
-        bgcolor="#1E293B",
-        color="white",
-        expand=True,
-        height=40,
-        on_click=lambda e: set_mode(True),
-    )
+    beginner_mode_btn = ft.Button("PRESETS", bgcolor="#0284C7", color="white", expand=True, height=40, on_click=lambda e: set_mode(False))
+    pro_mode_btn = ft.Button("PRO CUSTOM", bgcolor="#1E293B", color="white", expand=True, height=40, on_click=lambda e: set_mode(True))
     mode_row = ft.Row([beginner_mode_btn, pro_mode_btn], spacing=8)
 
     # --- Gallery & PDF Controls ---
@@ -1423,6 +1430,7 @@ def main(page: ft.Page):
                             preset_cfg=preset_config,
                             match_mode=match_mode_radio.value,
                             pro_rsi_cfg=pro_rsi_config,
+                            pro_ma_cfg=pro_ma_config,
                             pro_cfg=pro_config,
                             pro_price_cfg=pro_price_rules,
                             is_pro_mode=False,
@@ -1442,6 +1450,7 @@ def main(page: ft.Page):
                             preset_cfg=preset_config,
                             match_mode=match_mode_radio.value,
                             pro_rsi_cfg=pro_rsi_config,
+                            pro_ma_cfg=pro_ma_config,
                             pro_cfg=pro_config,
                             pro_price_cfg=pro_price_rules,
                             is_pro_mode=True,
@@ -1502,7 +1511,7 @@ def main(page: ft.Page):
     )
 
     page.add(
-        ft.Container(height=18),
+        ft.Container(height=28),
         ft.Row([
             ft.Icon(ft.Icons.TRENDING_UP, color="#10B981", size=24),
             ft.Text("NSE Trending Screener", size=19, weight=ft.FontWeight.BOLD),
