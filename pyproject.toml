@@ -18,6 +18,3 @@ dependencies = [
 org = "com.nsetrending"
 product = "NSE Trending OI"
 company = "NSE Screener"
-
-[tool.flet.app]
-path = "src"
