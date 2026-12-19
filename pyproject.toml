@@ -1,26 +1,22 @@
 [project]
 name = "nse-trending-screener"
-version = "1.0.0"
-description = "NSE Trending Screener & Multi-Timeframe Chart Deck"
-readme = "README.md"
-requires-python = ">=3.9"
+version = "2.0.0"
+description = "NSE Trending Screener with On-Demand Smart Money OI Tracker & Multi-Timeframe Volume Charts"
+requires-python = ">=3.11"
 dependencies = [
-    "flet",
-    "yfinance",
-    "pandas",
-    "Pillow",
+    "flet==0.27.6",
+    "yfinance>=0.2.50",
+    "pandas>=2.2.0",
+    "numpy>=1.26.0",
+    "matplotlib>=3.9.0",
+    "requests>=2.32.0",
+    "openpyxl>=3.1.5",
 ]
 
 [tool.flet]
-org = "com.nsescreener"
-product = "NSE Trending Screener"
+org = "com.nsetrending"
+product = "NSE Trending OI"
 company = "NSE Screener"
-copyright = "Copyright (C) 2026"
 
 [tool.flet.app]
-path = "."
-
-[tool.flet.android.permission]
-"android.permission.INTERNET" = true
-"android.permission.READ_EXTERNAL_STORAGE" = true
-"android.permission.WRITE_EXTERNAL_STORAGE" = true
+path = "src"
