@@ -2,15 +2,16 @@
 name = "nse-trending-screener"
 version = "2.0.0"
 description = "NSE Trending Screener with On-Demand Smart Money OI Tracker & Multi-Timeframe Volume Charts"
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.13"
 dependencies = [
-    "flet==0.27.6",
+    "flet[all]==0.27.6",
     "yfinance>=0.2.50",
     "pandas>=2.2.0",
     "numpy>=1.26.0",
     "matplotlib>=3.9.0",
     "requests>=2.32.0",
     "openpyxl>=3.1.5",
+    "Pillow>=10.4.0",
 ]
 
 [tool.flet]
