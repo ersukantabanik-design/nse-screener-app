@@ -18,7 +18,7 @@ from PIL import Image as PILImage
 matplotlib.use("Agg")
 
 # ==============================================================================
-# 1. NSE INDEX & EQUITY UNIVERSES (EARLIER FUNCTIONALITY INTACT)
+# 1. NSE INDEX & EQUITY UNIVERSES
 # ==============================================================================
 NSE_HEADERS = {
     "User-Agent": (
@@ -50,7 +50,6 @@ UNIVERSE_URLS = {
 
 UNIVERSE_CACHE: dict[str, list[str]] = {}
 
-# Smart Money F&O Universe (Tab 2 On-Demand)
 INDICES_LIST = ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50"]
 
 MAJOR_FNO_STOCKS = [
@@ -86,7 +85,6 @@ def to_yf_ticker(symbol: str) -> str:
 
 
 def fetch_universe_symbols(universe_name: str, custom_text: str = "") -> list[str]:
-    """Fetches constituent symbols for Nifty 50/100/Midcap/Smallcap/500/750/All NSE or Custom."""
     if universe_name == "CUSTOM TICKERS":
         syms = [s.strip().upper() for s in re.split(r"[,\s\n]+", custom_text) if s.strip()]
         return list(dict.fromkeys(syms))
@@ -104,21 +102,14 @@ def fetch_universe_symbols(universe_name: str, custom_text: str = "") -> list[st
     if "SERIES" in df.columns:
         df = df[df["SERIES"].astype(str).str.strip().str.upper() == "EQ"]
 
-    symbols = (
-        df[sym_col]
-        .dropna()
-        .astype(str)
-        .str.strip()
-        .str.upper()
-        .tolist()
-    )
+    symbols = df[sym_col].dropna().astype(str).str.strip().str.upper().tolist()
     symbols = [s for s in symbols if s and s != "NAN"]
     UNIVERSE_CACHE[universe_name] = symbols
     return symbols
 
 
 # ==============================================================================
-# 2. TECHNICAL INDICATORS & SCREENER LOGIC (TAB 1)
+# 2. TECHNICAL INDICATORS & MULTI-RULE SCREENER
 # ==============================================================================
 def compute_rsi(series: pd.Series, period: int = 14) -> pd.Series:
     delta = series.diff()
@@ -128,46 +119,79 @@ def compute_rsi(series: pd.Series, period: int = 14) -> pd.Series:
     return 100 - (100 / (1 + rs))
 
 
-def evaluate_stock_preset(df_1d: pd.DataFrame, preset: str, rsi_min: float, rsi_max: float) -> tuple[bool, str]:
+def evaluate_stock_rules(
+    df_1d: pd.DataFrame,
+    df_1w: pd.DataFrame,
+    selected_presets: list[str],
+    match_mode: str,
+    d_rsi_min: float,
+    d_rsi_max: float,
+    w_rsi_min: float,
+    w_rsi_max: float,
+) -> tuple[bool, str]:
     if df_1d.empty or len(df_1d) < 55:
         return False, ""
+
     close = df_1d["Close"]
     vol = df_1d["Volume"]
     ema22 = close.ewm(span=22, adjust=False).mean()
     ema50 = close.ewm(span=50, adjust=False).mean()
     ema200 = close.ewm(span=200, adjust=False).mean() if len(close) >= 200 else ema50
-    rsi_val = float(compute_rsi(close, 14).iloc[-1])
+    d_rsi = float(compute_rsi(close, 14).iloc[-1])
 
-    if not (rsi_min <= rsi_val <= rsi_max):
+    if not (d_rsi_min <= d_rsi <= d_rsi_max):
         return False, ""
 
+    w_rsi = None
+    if not df_1w.empty and len(df_1w) >= 20:
+        w_rsi = float(compute_rsi(df_1w["Close"], 14).iloc[-1])
+        if not (w_rsi_min <= w_rsi <= w_rsi_max):
+            return False, ""
+
+    if not selected_presets:
+        tag = f"1D RSI {d_rsi:.1f}" + (f" | 1W RSI {w_rsi:.1f}" if w_rsi is not None else "")
+        return True, tag
+
     c = float(close.iloc[-1])
-    e22 = float(ema22.iloc[-1])
-    e50 = float(ema50.iloc[-1])
-    e200 = float(ema200.iloc[-1])
+    e22, e50, e200 = float(ema22.iloc[-1]), float(ema50.iloc[-1]), float(ema200.iloc[-1])
     vol_avg = float(vol.tail(20).mean()) if len(vol) >= 20 else float(vol.mean())
     vol_now = float(vol.iloc[-1])
 
-    if preset == "ALL (No Filter)":
-        return True, f"RSI {rsi_val:.1f}"
-    if preset == "Bullish Trend (Price > EMA22 > EMA50 > EMA200)":
-        ok = c > e22 > e50 > e200
-        return ok, f"Trend | RSI {rsi_val:.1f}"
-    if preset == "Volume Breakout (20D High + Vol > 1.5x)":
-        high20 = float(df_1d["High"].iloc[-21:-1].max())
-        ok = c > high20 and vol_now > 1.5 * vol_avg
-        return ok, f"Breakout | RSI {rsi_val:.1f}"
-    if preset == "Pullback to EMA22 (Uptrend)":
-        ok = (e22 > e50) and (abs(c - e22) / e22 <= 0.02)
-        return ok, f"Pullback | RSI {rsi_val:.1f}"
-    if preset == "Bearish Breakdown (Price < EMA22 < EMA50)":
-        ok = c < e22 < e50
-        return ok, f"Breakdown | RSI {rsi_val:.1f}"
-    return True, f"RSI {rsi_val:.1f}"
+    results = []
+    matched_names = []
+
+    for rule in selected_presets:
+        ok = False
+        if rule == "Bullish Trend (EMA22>50>200)":
+            ok = c > e22 > e50 > e200
+        elif rule == "Volume Breakout (20D High + Vol>1.5x)":
+            high20 = float(df_1d["High"].iloc[-21:-1].max())
+            ok = c > high20 and vol_now > 1.5 * vol_avg
+        elif rule == "Pullback to EMA22":
+            ok = (e22 > e50) and (abs(c - e22) / e22 <= 0.025)
+        elif rule == "Trend Reversal (HH/HL)":
+            h_now = float(df_1d["High"].tail(5).max())
+            h_prev = float(df_1d["High"].iloc[-15:-5].max())
+            l_now = float(df_1d["Low"].tail(5).min())
+            l_prev = float(df_1d["Low"].iloc[-15:-5].min())
+            ok = (h_now > h_prev) and (l_now > l_prev) and (c > e22)
+        elif rule == "Bearish Breakdown (Price<EMA22<50)":
+            ok = c < e22 < e50
+
+        results.append(ok)
+        if ok:
+            matched_names.append(rule.split(" (")[0])
+
+    passed = all(results) if match_mode == "ALL" else any(results)
+    if not passed:
+        return False, ""
+
+    rsi_txt = f"1D RSI {d_rsi:.1f}" + (f" | 1W {w_rsi:.1f}" if w_rsi is not None else "")
+    return True, f"{', '.join(matched_names)} | {rsi_txt}"
 
 
 # ==============================================================================
-# 3. SMART MONEY OI REPORT FETCHER & PARSER (TAB 2 ON-DEMAND)
+# 3. SMART MONEY OI REPORT FETCHER & PARSER (ON-DEMAND)
 # ==============================================================================
 def extract_op_csv_from_zip(zip_bytes: bytes):
     with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
@@ -315,18 +339,16 @@ def parse_op_csv_to_oi_summary(csv_bytes: bytes, target_symbols: list[str]):
 
 
 # ==============================================================================
-# 4. MULTI-TIMEFRAME CHART ENGINE (PURE REQUESTS + VOLUME ON EVERY TIMEFRAME)
+# 4. MULTI-TIMEFRAME CHART ENGINE (VOLUME ON EVERY TIMEFRAME + EMA + S/R + OI)
 # ==============================================================================
 def fetch_ohlcv(symbol: str, interval: str, period: str) -> pd.DataFrame:
-    """Android-safe Yahoo Finance OHLCV fetcher using pure requests (no yfinance/curl-cffi)."""
     ticker = to_yf_ticker(symbol)
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
     params = {"range": period, "interval": interval}
     try:
         resp = requests.get(url, headers=YF_HEADERS, params=params, timeout=15)
         resp.raise_for_status()
-        data = resp.json()
-        result = data["chart"]["result"][0]
+        result = resp.json()["chart"]["result"][0]
         timestamps = result.get("timestamp", [])
         quote = result["indicators"]["quote"][0]
         if not timestamps:
@@ -348,7 +370,17 @@ def fetch_ohlcv(symbol: str, interval: str, period: str) -> pd.DataFrame:
         return pd.DataFrame()
 
 
-def plot_tf_panel(ax_p, ax_v, df: pd.DataFrame, title: str, ce_wall=None, pe_wall=None, dark_mode=True):
+def plot_tf_panel(
+    ax_p,
+    ax_v,
+    df: pd.DataFrame,
+    title: str,
+    ce_wall=None,
+    pe_wall=None,
+    show_ema=True,
+    show_sr=True,
+    dark_mode=True,
+):
     bg = "#0f172a" if dark_mode else "#ffffff"
     fg = "#e2e8f0" if dark_mode else "#0f172a"
     grid_c = "#1e293b" if dark_mode else "#e2e8f0"
@@ -363,6 +395,11 @@ def plot_tf_panel(ax_p, ax_v, df: pd.DataFrame, title: str, ce_wall=None, pe_wal
         ax_v.set_xticks([])
         return
 
+    df_full_close = df["Close"]
+    ema22_full = df_full_close.ewm(span=22, adjust=False).mean()
+    ema50_full = df_full_close.ewm(span=50, adjust=False).mean()
+    ema200_full = df_full_close.ewm(span=200, adjust=False).mean()
+
     df = df.tail(90).reset_index()
     n = len(df)
     x = np.arange(n)
@@ -374,11 +411,17 @@ def plot_tf_panel(ax_p, ax_v, df: pd.DataFrame, title: str, ce_wall=None, pe_wal
         bh = max(abs(c[i] - o[i]), (h[i] - l[i]) * 0.02 + 1e-6)
         ax_p.add_patch(Rectangle((i - 0.31, min(o[i], c[i])), 0.62, bh, facecolor=col, edgecolor=col, zorder=3))
 
-    cs = pd.Series(c)
-    if n >= 22:
-        ax_p.plot(x, cs.ewm(span=22, adjust=False).mean(), color="#38bdf8", linewidth=1.2, zorder=4)
-    if n >= 50:
-        ax_p.plot(x, cs.ewm(span=50, adjust=False).mean(), color="#f59e0b", linewidth=1.1, zorder=4)
+    if show_ema:
+        ax_p.plot(x, ema22_full.tail(n).values, color="#38bdf8", linewidth=1.2, label="EMA 22", zorder=4)
+        ax_p.plot(x, ema50_full.tail(n).values, color="#f59e0b", linewidth=1.1, label="EMA 50", zorder=4)
+        if len(df_full_close) >= 200:
+            ax_p.plot(x, ema200_full.tail(n).values, color="#c084fc", linewidth=1.1, label="EMA 200", zorder=4)
+
+    if show_sr and n >= 20:
+        res_lvl = float(np.max(h[-30:]))
+        sup_lvl = float(np.min(l[-30:]))
+        ax_p.axhline(res_lvl, color="#fb7185", linestyle=":", linewidth=1.0, alpha=0.8)
+        ax_p.axhline(sup_lvl, color="#34d399", linestyle=":", linewidth=1.0, alpha=0.8)
 
     if ce_wall and ce_wall > 0:
         ax_p.axhline(ce_wall, color="#f43f5e", linestyle="--", linewidth=1.6, zorder=5)
@@ -395,7 +438,7 @@ def plot_tf_panel(ax_p, ax_v, df: pd.DataFrame, title: str, ce_wall=None, pe_wal
     ax_p.set_xlim(-1, n + 1)
     ax_p.set_xticklabels([])
 
-    # Per-timeframe Volume Bars
+    # Dedicated Volume Panel for this timeframe
     v_cols = [up_c if c[i] >= o[i] else dn_c for i in range(n)]
     if np.nanmax(v) > 0:
         ax_v.bar(x, v, width=0.65, color=v_cols, alpha=0.82, zorder=2)
@@ -420,10 +463,18 @@ def plot_tf_panel(ax_p, ax_v, df: pd.DataFrame, title: str, ce_wall=None, pe_wal
     ax_v.set_xticklabels(labels, fontsize=7, color=fg)
 
 
-def generate_chart_png_bytes(symbol: str, ce_wall=None, pe_wall=None, include_monthly=False, dark_mode=True) -> bytes:
+def generate_chart_png_bytes(
+    symbol: str,
+    ce_wall=None,
+    pe_wall=None,
+    include_monthly=False,
+    show_ema=True,
+    show_sr=True,
+    dark_mode=True,
+) -> bytes:
     tfs = [
         ("1H (Hourly + Hourly Vol)", "60m", "30d"),
-        ("1D (Daily + Daily Vol)", "1d", "9mo"),
+        ("1D (Daily + Daily Vol)", "1d", "1y"),
         ("1W (Weekly + Weekly Vol)", "1wk", "3y"),
     ]
     if include_monthly:
@@ -447,7 +498,10 @@ def generate_chart_png_bytes(symbol: str, ce_wall=None, pe_wall=None, include_mo
 
     for idx, (label, interval, period) in enumerate(tfs):
         df = fetch_ohlcv(symbol, interval, period)
-        plot_tf_panel(axes[idx * 2], axes[idx * 2 + 1], df, label, ce_wall=ce_wall, pe_wall=pe_wall, dark_mode=dark_mode)
+        plot_tf_panel(
+            axes[idx * 2], axes[idx * 2 + 1], df, label,
+            ce_wall=ce_wall, pe_wall=pe_wall, show_ema=show_ema, show_sr=show_sr, dark_mode=dark_mode,
+        )
 
     plt.subplots_adjust(left=0.04, right=0.91, top=0.955, bottom=0.03)
     buf = io.BytesIO()
@@ -457,10 +511,10 @@ def generate_chart_png_bytes(symbol: str, ce_wall=None, pe_wall=None, include_mo
 
 
 # ==============================================================================
-# 5. FLET UI (TAB 1: FULL NSE SCREENER + TAB 2: ON-DEMAND SMART MONEY OI)
+# 5. FLET MOBILE-SAFE UI (NO ft.Tabs COLLAPSE BUG)
 # ==============================================================================
 def main(page: ft.Page):
-    page.title = "NSE Trending Screener + Smart Money OI"
+    page.title = "NSE Trending OI"
     page.theme_mode = ft.ThemeMode.DARK
     page.padding = 12
     page.scroll = ft.ScrollMode.AUTO
@@ -471,6 +525,8 @@ def main(page: ft.Page):
         "oi_date": datetime.date.today().strftime("%d%m%Y"),
         "dark_chart": True,
         "include_monthly": False,
+        "show_ema": True,
+        "show_sr": True,
         "scan_matches": [],
         "current_idx": 0,
         "shortlisted": {},
@@ -478,8 +534,9 @@ def main(page: ft.Page):
         "current_symbol": None,
     }
 
-    chart_status = ft.Text("Run a scan in Tab 1 or fetch Smart Money OI in Tab 2 to view charts.", size=12, color=ft.Colors.BLUE_GREY_300)
-    chart_img = ft.Image(src_base64="", visible=False, fit=ft.ImageFit.CONTAIN, expand=True)
+    # --- Shared Chart Viewer ---
+    chart_status = ft.Text("Run a scan or tap any F&O OI card to view 1H/1D/1W + Volume charts.", size=12, color=ft.Colors.BLUE_GREY_300)
+    chart_img = ft.Image(src_base64="", visible=False, fit=ft.ImageFit.CONTAIN)
     chart_loader = ft.ProgressRing(visible=False, width=22, height=22)
     shortlist_badge = ft.Text("Shortlisted: 0", size=12, weight=ft.FontWeight.BOLD, color=ft.Colors.GREEN_300)
 
@@ -492,8 +549,13 @@ def main(page: ft.Page):
         def worker():
             try:
                 png = generate_chart_png_bytes(
-                    symbol, ce_wall=ce_wall, pe_wall=pe_wall,
-                    include_monthly=state["include_monthly"], dark_mode=state["dark_chart"],
+                    symbol,
+                    ce_wall=ce_wall,
+                    pe_wall=pe_wall,
+                    include_monthly=state["include_monthly"],
+                    show_ema=state["show_ema"],
+                    show_sr=state["show_sr"],
+                    dark_mode=state["dark_chart"],
                 )
                 state["current_png"] = png
                 state["current_symbol"] = symbol
@@ -550,12 +612,12 @@ def main(page: ft.Page):
         page.update()
 
     # ==========================================================================
-    # TAB 1: FULL NSE TRENDING SCREENER
+    # VIEW 1: FULL NSE TRENDING SCREENER
     # ==========================================================================
     universe_dd = ft.Dropdown(
         label="NSE Universe",
         value="NIFTY 50",
-        width=260,
+        expand=True,
         options=[
             ft.dropdown.Option("NIFTY 50"),
             ft.dropdown.Option("NIFTY 100"),
@@ -567,25 +629,34 @@ def main(page: ft.Page):
             ft.dropdown.Option("CUSTOM TICKERS"),
         ],
     )
-    preset_dd = ft.Dropdown(
-        label="Strategy Preset",
-        value="Bullish Trend (Price > EMA22 > EMA50 > EMA200)",
-        width=310,
-        options=[
-            ft.dropdown.Option("ALL (No Filter)"),
-            ft.dropdown.Option("Bullish Trend (Price > EMA22 > EMA50 > EMA200)"),
-            ft.dropdown.Option("Volume Breakout (20D High + Vol > 1.5x)"),
-            ft.dropdown.Option("Pullback to EMA22 (Uptrend)"),
-            ft.dropdown.Option("Bearish Breakdown (Price < EMA22 < EMA50)"),
-        ],
+    match_mode_dd = ft.Dropdown(
+        label="Match",
+        value="ANY",
+        width=105,
+        options=[ft.dropdown.Option("ANY"), ft.dropdown.Option("ALL")],
     )
-    custom_tickers_tf = ft.TextField(label="Custom Tickers (comma-separated)", hint_text="RELIANCE, TCS, SBIN", width=260)
-    start_num_tf = ft.TextField(label="Start #", value="1", width=90)
-    batch_size_tf = ft.TextField(label="Batch Size", value="25", width=100)
-    rsi_min_tf = ft.TextField(label="RSI Min", value="0", width=90)
-    rsi_max_tf = ft.TextField(label="RSI Max", value="100", width=90)
-    monthly_sw = ft.Switch(label="Include 1M", value=False, on_change=lambda e: state.update({"include_monthly": e.control.value}))
-    dark_sw = ft.Switch(label="Dark Chart", value=True, on_change=lambda e: state.update({"dark_chart": e.control.value}))
+    custom_tickers_tf = ft.TextField(label="Custom Tickers (comma-separated)", hint_text="RELIANCE, TCS, SBIN")
+
+    preset_checks = [
+        ft.Checkbox(label="Bullish Trend (EMA22>50>200)", value=True),
+        ft.Checkbox(label="Volume Breakout (20D High + Vol>1.5x)", value=False),
+        ft.Checkbox(label="Pullback to EMA22", value=False),
+        ft.Checkbox(label="Trend Reversal (HH/HL)", value=False),
+        ft.Checkbox(label="Bearish Breakdown (Price<EMA22<50)", value=False),
+    ]
+
+    start_num_tf = ft.TextField(label="Start #", value="1", width=80)
+    batch_size_tf = ft.TextField(label="Batch", value="20", width=80)
+    d_rsi_min_tf = ft.TextField(label="1D RSI >=", value="0", width=85)
+    d_rsi_max_tf = ft.TextField(label="1D RSI <=", value="100", width=85)
+    w_rsi_min_tf = ft.TextField(label="1W RSI >=", value="0", width=85)
+    w_rsi_max_tf = ft.TextField(label="1W RSI <=", value="100", width=85)
+
+    monthly_sw = ft.Switch(label="1M Chart", value=False, on_change=lambda e: state.update({"include_monthly": e.control.value}))
+    ema_sw = ft.Switch(label="EMAs", value=True, on_change=lambda e: state.update({"show_ema": e.control.value}))
+    sr_sw = ft.Switch(label="S/R Lines", value=True, on_change=lambda e: state.update({"show_sr": e.control.value}))
+    dark_sw = ft.Switch(label="Dark", value=True, on_change=lambda e: state.update({"dark_chart": e.control.value}))
+
     scan_status = ft.Text("Ready to scan Nifty 50 / 100 / Midcap / Smallcap / 500 / 750 / All NSE.", size=12, color=ft.Colors.BLUE_GREY_300)
     scan_loader = ft.ProgressRing(visible=False, width=20, height=20)
 
@@ -598,23 +669,26 @@ def main(page: ft.Page):
             try:
                 all_syms = fetch_universe_symbols(universe_dd.value, custom_tickers_tf.value)
                 start_i = max(0, int(start_num_tf.value or 1) - 1)
-                b_size = max(1, int(batch_size_tf.value or 25))
-                r_min = float(rsi_min_tf.value or 0)
-                r_max = float(rsi_max_tf.value or 100)
+                b_size = max(1, int(batch_size_tf.value or 20))
+                d_min, d_max = float(d_rsi_min_tf.value or 0), float(d_rsi_max_tf.value or 100)
+                w_min, w_max = float(w_rsi_min_tf.value or 0), float(w_rsi_max_tf.value or 100)
+                chosen = [cb.label for cb in preset_checks if cb.value]
                 batch = all_syms[start_i : start_i + b_size]
 
                 matches = []
+                need_weekly = (w_min > 0 or w_max < 100)
                 for idx, sym in enumerate(batch, 1):
-                    scan_status.value = f"Scanning {idx}/{len(batch)}: {sym} (Universe total: {len(all_syms)})..."
+                    scan_status.value = f"Scanning {idx}/{len(batch)}: {sym} (Total: {len(all_syms)})..."
                     page.update()
                     df_1d = fetch_ohlcv(sym, "1d", "1y")
-                    ok, note = evaluate_stock_preset(df_1d, preset_dd.value, r_min, r_max)
+                    df_1w = fetch_ohlcv(sym, "1wk", "3y") if need_weekly else pd.DataFrame()
+                    ok, note = evaluate_stock_rules(df_1d, df_1w, chosen, match_mode_dd.value, d_min, d_max, w_min, w_max)
                     if ok:
                         matches.append((sym, note))
 
                 state["scan_matches"] = matches
                 state["current_idx"] = 0
-                scan_status.value = f"Done! {len(matches)}/{len(batch)} matched in {universe_dd.value} (#{start_i + 1}–{start_i + len(batch)})."
+                scan_status.value = f"Done! {len(matches)}/{len(batch)} matched in {universe_dd.value}."
                 if matches:
                     load_gallery_index(0)
             except Exception as ex:
@@ -625,39 +699,37 @@ def main(page: ft.Page):
 
         threading.Thread(target=worker, daemon=True).start()
 
-    tab1_content = ft.Column(
-        [
-            ft.Row([universe_dd, preset_dd], wrap=True),
-            ft.Row([custom_tickers_tf, start_num_tf, batch_size_tf, rsi_min_tf, rsi_max_tf], wrap=True),
-            ft.Row(
-                [
-                    ft.ElevatedButton("Run Batch Scan", icon=ft.Icons.PLAY_ARROW, on_click=on_run_scan),
-                    monthly_sw,
-                    dark_sw,
-                    scan_loader,
-                ],
-                wrap=True,
-            ),
+    screener_view = ft.Column(
+        visible=True,
+        spacing=10,
+        controls=[
+            ft.Row([universe_dd, match_mode_dd]),
+            custom_tickers_tf,
+            ft.Text("Strategy Presets:", size=13, weight=ft.FontWeight.BOLD),
+            ft.Column(preset_checks, spacing=2),
+            ft.Text("Batch & Multi-Timeframe RSI Filters:", size=13, weight=ft.FontWeight.BOLD),
+            ft.Row([start_num_tf, batch_size_tf, d_rsi_min_tf, d_rsi_max_tf, w_rsi_min_tf, w_rsi_max_tf], wrap=True),
+            ft.Row([monthly_sw, ema_sw, sr_sw, dark_sw], wrap=True),
+            ft.Row([ft.ElevatedButton("Run Batch Scan", icon=ft.Icons.PLAY_ARROW, on_click=on_run_scan), scan_loader]),
             scan_status,
         ],
-        spacing=10,
     )
 
     # ==========================================================================
-    # TAB 2: ON-DEMAND SMART MONEY OI TRACKER (F&O PRE-MARKET WORKFLOW)
+    # VIEW 2: ON-DEMAND SMART MONEY OI TRACKER (F&O PRE-MARKET)
     # ==========================================================================
     oi_scope_dd = ft.Dropdown(
         label="F&O Universe (On-Demand)",
         value="ALL_MAJOR",
-        width=310,
+        expand=True,
         options=[
             ft.dropdown.Option("INDICES", "Indices Only (Nifty, BankNifty, FinNifty...)"),
             ft.dropdown.Option("ALL_MAJOR", "Nifty + BankNifty + Major F&O Stocks (47)"),
             ft.dropdown.Option("CUSTOM", "Custom F&O Symbol"),
         ],
     )
-    oi_custom_tf = ft.TextField(label="Custom F&O Symbol", hint_text="e.g. RELIANCE", width=180)
-    oi_status = ft.Text("On-demand: Fetch NSE F&O report only when you need Smart Money OI levels.", size=12, color=ft.Colors.AMBER_300)
+    oi_custom_tf = ft.TextField(label="Custom F&O Symbol", hint_text="e.g. RELIANCE")
+    oi_status = ft.Text("On-demand: Tap 'Auto-Fetch NSE Report' or upload foDDMMYYYY.zip / opDDMMYYYY.csv.", size=12, color=ft.Colors.AMBER_300)
     oi_loader = ft.ProgressRing(visible=False, width=20, height=20)
     oi_cards = ft.Column(spacing=8)
 
@@ -696,21 +768,15 @@ def main(page: ft.Page):
                                 alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                                 wrap=True,
                             ),
-                            ft.Row(
-                                [
-                                    ft.Text(f"Call Wall (Cap): {ce_s:,.0f} CE ({ce_oi:,} lots)" if ce_s else "Call Wall: N/A", size=12, color=ft.Colors.RED_300),
-                                    ft.Text(f"Put Wall (Floor): {pe_s:,.0f} PE ({pe_oi:,} lots)" if pe_s else "Put Wall: N/A", size=12, color=ft.Colors.GREEN_300),
-                                ],
-                                wrap=True,
-                                spacing=16,
-                            ),
+                            ft.Text(f"Call Wall (Cap): {ce_s:,.0f} CE ({ce_oi:,} lots)" if ce_s else "Call Wall: N/A", size=12, color=ft.Colors.RED_300),
+                            ft.Text(f"Put Wall (Floor): {pe_s:,.0f} PE ({pe_oi:,} lots)" if pe_s else "Put Wall: N/A", size=12, color=ft.Colors.GREEN_300),
                             ft.ElevatedButton(
                                 f"Plot {sym} (1H/1D/1W + Vol + OI Walls)",
                                 icon=ft.Icons.CANDLESTICK_CHART,
                                 on_click=lambda e, s=sym, c=ce_s, p=pe_s: show_chart(s, ce_wall=c, pe_wall=p, note=f"OI Exp {exp}"),
                             ),
                         ],
-                        spacing=6,
+                        spacing=5,
                     ),
                 )
             )
@@ -777,13 +843,16 @@ def main(page: ft.Page):
     picker = ft.FilePicker(on_result=on_pick_oi_file)
     page.overlay.append(picker)
 
-    tab2_content = ft.Column(
-        [
-            ft.Row([oi_scope_dd, oi_custom_tf], wrap=True),
+    oi_view = ft.Column(
+        visible=False,
+        spacing=10,
+        controls=[
+            oi_scope_dd,
+            oi_custom_tf,
             ft.Row(
                 [
-                    ft.ElevatedButton("Auto-Fetch NSE Report", icon=ft.Icons.CLOUD_DOWNLOAD, on_click=on_auto_fetch_oi),
-                    ft.OutlinedButton("Upload ZIP / CSV", icon=ft.Icons.UPLOAD_FILE, on_click=lambda _: picker.pick_files(allowed_extensions=["zip", "csv"])),
+                    ft.ElevatedButton("Auto-Fetch NSE", icon=ft.Icons.CLOUD_DOWNLOAD, on_click=on_auto_fetch_oi),
+                    ft.OutlinedButton("Upload ZIP/CSV", icon=ft.Icons.UPLOAD_FILE, on_click=lambda _: picker.pick_files(allowed_extensions=["zip", "csv"])),
                     ft.OutlinedButton("Export Excel", icon=ft.Icons.TABLE_VIEW, on_click=on_export_excel),
                     oi_loader,
                 ],
@@ -793,15 +862,26 @@ def main(page: ft.Page):
             ft.Divider(),
             oi_cards,
         ],
-        spacing=10,
     )
 
-    tabs = ft.Tabs(
-        selected_index=0,
-        tabs=[
-            ft.Tab(text="NSE Trending Screener", icon=ft.Icons.TRENDING_UP, content=ft.Container(content=tab1_content, padding=10)),
-            ft.Tab(text="Smart Money OI (F&O)", icon=ft.Icons.RADAR, content=ft.Container(content=tab2_content, padding=10)),
-        ],
+    # --- Top Mode Switcher (Replaces ft.Tabs so Android never collapses height) ---
+    btn_screener = ft.ElevatedButton("NSE Screener", icon=ft.Icons.TRENDING_UP, bgcolor="#2563eb", color="#ffffff", expand=True)
+    btn_oi = ft.OutlinedButton("Smart Money OI", icon=ft.Icons.RADAR, expand=True)
+
+    def switch_mode(mode: str):
+        is_scr = (mode == "screener")
+        screener_view.visible = is_scr
+        oi_view.visible = not is_scr
+        btn_screener.bgcolor = "#2563eb" if is_scr else "#1e293b"
+        btn_oi.bgcolor = "#1e293b" if is_scr else "#2563eb"
+        page.update()
+
+    btn_screener.on_click = lambda _: switch_mode("screener")
+    btn_oi.on_click = lambda _: switch_mode("oi")
+
+    page.appbar = ft.AppBar(
+        title=ft.Text("NSE Trending OI", weight=ft.FontWeight.BOLD),
+        bgcolor="#0f172a",
     )
 
     chart_section = ft.Container(
@@ -814,7 +894,7 @@ def main(page: ft.Page):
                     [
                         ft.ElevatedButton("Prev", icon=ft.Icons.ARROW_BACK, on_click=lambda _: load_gallery_index(state["current_idx"] - 1)),
                         ft.ElevatedButton("Shortlist", icon=ft.Icons.CHECK, bgcolor="#15803d", color="#fff", on_click=on_shortlist),
-                        ft.OutlinedButton("Discard / Next", icon=ft.Icons.CLOSE, on_click=on_discard),
+                        ft.OutlinedButton("Next", icon=ft.Icons.CLOSE, on_click=on_discard),
                         ft.OutlinedButton("Export PDF", icon=ft.Icons.PICTURE_AS_PDF, on_click=on_export_pdf),
                         shortlist_badge,
                         chart_loader,
@@ -828,7 +908,14 @@ def main(page: ft.Page):
         ),
     )
 
-    page.add(tabs, ft.Divider(), chart_section)
+    page.add(
+        ft.Row([btn_screener, btn_oi], spacing=8),
+        ft.Divider(),
+        screener_view,
+        oi_view,
+        ft.Divider(),
+        chart_section,
+    )
 
 
 ft.app(target=main)
