@@ -12,7 +12,6 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import requests
-import yfinance as yf
 from matplotlib.patches import Rectangle
 from PIL import Image as PILImage
 
@@ -29,6 +28,14 @@ NSE_HEADERS = {
     ),
     "Accept": "*/*",
     "Referer": "https://www.nseindia.com/",
+}
+
+YF_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/130.0.0.0 Safari/537.36"
+    )
 }
 
 UNIVERSE_URLS = {
@@ -94,7 +101,6 @@ def fetch_universe_symbols(universe_name: str, custom_text: str = "") -> list[st
     df.columns = [str(c).strip().upper() for c in df.columns]
 
     sym_col = next((c for c in df.columns if c in ("SYMBOL", "TCKRSYMB")), df.columns[0])
-    # Filter to EQ series if EQUITY_L.csv
     if "SERIES" in df.columns:
         df = df[df["SERIES"].astype(str).str.strip().str.upper() == "EQ"]
 
@@ -309,20 +315,37 @@ def parse_op_csv_to_oi_summary(csv_bytes: bytes, target_symbols: list[str]):
 
 
 # ==============================================================================
-# 4. MULTI-TIMEFRAME CHART ENGINE (VOLUME ON EVERY TIMEFRAME + OI WALLS)
+# 4. MULTI-TIMEFRAME CHART ENGINE (PURE REQUESTS + VOLUME ON EVERY TIMEFRAME)
 # ==============================================================================
 def fetch_ohlcv(symbol: str, interval: str, period: str) -> pd.DataFrame:
-    df = yf.download(to_yf_ticker(symbol), period=period, interval=interval, progress=False, auto_adjust=False)
-    if df is None or df.empty:
+    """Android-safe Yahoo Finance OHLCV fetcher using pure requests (no yfinance/curl-cffi)."""
+    ticker = to_yf_ticker(symbol)
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
+    params = {"range": period, "interval": interval}
+    try:
+        resp = requests.get(url, headers=YF_HEADERS, params=params, timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
+        result = data["chart"]["result"][0]
+        timestamps = result.get("timestamp", [])
+        quote = result["indicators"]["quote"][0]
+        if not timestamps:
+            return pd.DataFrame()
+        df = pd.DataFrame(
+            {
+                "Date": pd.to_datetime(timestamps, unit="s"),
+                "Open": quote.get("open", []),
+                "High": quote.get("high", []),
+                "Low": quote.get("low", []),
+                "Close": quote.get("close", []),
+                "Volume": quote.get("volume", []),
+            }
+        )
+        df = df.dropna(subset=["Open", "High", "Low", "Close"]).copy()
+        df["Volume"] = pd.to_numeric(df["Volume"], errors="coerce").fillna(0)
+        return df.set_index("Date")
+    except Exception:
         return pd.DataFrame()
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = [c[0] for c in df.columns]
-    for col in ("Open", "High", "Low", "Close", "Volume"):
-        if col not in df.columns:
-            df[col] = 0.0
-    df = df[["Open", "High", "Low", "Close", "Volume"]].dropna(subset=["Open", "High", "Low", "Close"]).copy()
-    df["Volume"] = df["Volume"].fillna(0)
-    return df
 
 
 def plot_tf_panel(ax_p, ax_v, df: pd.DataFrame, title: str, ce_wall=None, pe_wall=None, dark_mode=True):
@@ -448,14 +471,13 @@ def main(page: ft.Page):
         "oi_date": datetime.date.today().strftime("%d%m%Y"),
         "dark_chart": True,
         "include_monthly": False,
-        "scan_matches": [],       # list of (symbol, note)
+        "scan_matches": [],
         "current_idx": 0,
-        "shortlisted": {},        # symbol -> png_bytes
+        "shortlisted": {},
         "current_png": None,
         "current_symbol": None,
     }
 
-    # --- Shared Chart Gallery & Shortlist Bar ---
     chart_status = ft.Text("Run a scan in Tab 1 or fetch Smart Money OI in Tab 2 to view charts.", size=12, color=ft.Colors.BLUE_GREY_300)
     chart_img = ft.Image(src_base64="", visible=False, fit=ft.ImageFit.CONTAIN, expand=True)
     chart_loader = ft.ProgressRing(visible=False, width=22, height=22)
@@ -493,7 +515,6 @@ def main(page: ft.Page):
         idx = max(0, min(idx, len(matches) - 1))
         state["current_idx"] = idx
         sym, note = matches[idx]
-        # Overlay OI walls automatically if Tab 2 data is already loaded
         ce_w, pe_w = None, None
         if not state["oi_summary_df"].empty:
             m = state["oi_summary_df"][state["oi_summary_df"]["SYMBOL"] == sym]
@@ -529,7 +550,7 @@ def main(page: ft.Page):
         page.update()
 
     # ==========================================================================
-    # TAB 1: FULL NSE TRENDING SCREENER (ALL EARLIER UNIVERSES & OPTIONS INTACT)
+    # TAB 1: FULL NSE TRENDING SCREENER
     # ==========================================================================
     universe_dd = ft.Dropdown(
         label="NSE Universe",
