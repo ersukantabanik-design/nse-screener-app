@@ -74,6 +74,13 @@ INDEX_YF_MAP = {
     "NIFTYNXT50": "^NSMIDCP",
 }
 
+LOOKBACK_BARS = {
+    "1M (20 Days)": 20,
+    "3M (63 Days)": 63,
+    "6M (126 Days)": 126,
+    "1Y (252 Days)": 252,
+}
+
 
 def to_yf_ticker(symbol: str) -> str:
     sym = symbol.strip().upper()
@@ -109,7 +116,7 @@ def fetch_universe_symbols(universe_name: str, custom_text: str = "") -> list[st
 
 
 # ==============================================================================
-# 2. TECHNICAL INDICATORS & MULTI-RULE SCREENER
+# 2. TECHNICAL INDICATORS & FLEXIBLE PRO SCREENER ENGINE
 # ==============================================================================
 def compute_rsi(series: pd.Series, period: int = 14) -> pd.Series:
     delta = series.diff()
@@ -119,75 +126,125 @@ def compute_rsi(series: pd.Series, period: int = 14) -> pd.Series:
     return 100 - (100 / (1 + rs))
 
 
-def evaluate_stock_rules(
-    df_1d: pd.DataFrame,
-    df_1w: pd.DataFrame,
-    selected_presets: list[str],
-    match_mode: str,
-    d_rsi_min: float,
-    d_rsi_max: float,
-    w_rsi_min: float,
-    w_rsi_max: float,
-) -> tuple[bool, str]:
-    if df_1d.empty or len(df_1d) < 55:
+def evaluate_flexible_rules(symbol: str, cfg: dict) -> tuple[bool, str]:
+    """
+    Evaluates:
+    - Custom EMA 1/2/3 (individual enable, custom period, Above/Below)
+    - Multi-TF RSI (1H, 1D, 1W, 1M) with individual enable + Min/Max
+    - Breakout / About to Breakout / Breakdown / About to Breakdown / Tight Consolidation / HH-HL
+    - Custom Volume Spike (Multiplier x N-day Average)
+    """
+    df_1d = fetch_ohlcv(symbol, "1d", "2y")
+    if df_1d.empty or len(df_1d) < 30:
         return False, ""
 
     close = df_1d["Close"]
+    high = df_1d["High"]
+    low = df_1d["Low"]
     vol = df_1d["Volume"]
-    ema22 = close.ewm(span=22, adjust=False).mean()
-    ema50 = close.ewm(span=50, adjust=False).mean()
-    ema200 = close.ewm(span=200, adjust=False).mean() if len(close) >= 200 else ema50
-    d_rsi = float(compute_rsi(close, 14).iloc[-1])
+    c = float(close.iloc[-1])
 
-    if not (d_rsi_min <= d_rsi <= d_rsi_max):
-        return False, ""
+    rule_results = []
+    tags = []
 
-    w_rsi = None
-    if not df_1w.empty and len(df_1w) >= 20:
-        w_rsi = float(compute_rsi(df_1w["Close"], 14).iloc[-1])
-        if not (w_rsi_min <= w_rsi <= w_rsi_max):
+    # 1. Custom EMAs (ANDed together when enabled, or combined via match_mode)
+    for ema_item in cfg["emas"]:
+        if not ema_item["enabled"]:
+            continue
+        p = max(2, int(ema_item["period"]))
+        ema_val = float(close.ewm(span=p, adjust=False).mean().iloc[-1])
+        cond = ema_item["cond"]
+        ok = (c > ema_val) if cond == "Above" else (c < ema_val)
+        rule_results.append(ok)
+        if ok:
+            tags.append(f"{'>' if cond == 'Above' else '<'}EMA{p}")
+
+    # 2. Breakout / Breakdown / Consolidation
+    lb = cfg["lookback_bars"]
+    if len(df_1d) > lb + 1:
+        prev_high = float(high.iloc[-(lb + 1) : -1].max())
+        prev_low = float(low.iloc[-(lb + 1) : -1].min())
+    else:
+        prev_high = float(high.iloc[:-1].max())
+        prev_low = float(low.iloc[:-1].min())
+
+    if cfg["chk_breakout"]:
+        ok = c > prev_high
+        rule_results.append(ok)
+        if ok:
+            tags.append(f"BO({lb}D)")
+
+    if cfg["chk_about_bo"]:
+        ok = (prev_high * 0.98 <= c <= prev_high)
+        rule_results.append(ok)
+        if ok:
+            tags.append(f"NearBO({lb}D)")
+
+    if cfg["chk_tight_consol"]:
+        rng_pct = ((prev_high - prev_low) / prev_low * 100) if prev_low > 0 else 999
+        ok = (rng_pct <= 15.0) and (c >= prev_low + 0.65 * (prev_high - prev_low))
+        rule_results.append(ok)
+        if ok:
+            tags.append(f"Consol({rng_pct:.1f}%)")
+
+    if cfg["chk_breakdown"]:
+        ok = c < prev_low
+        rule_results.append(ok)
+        if ok:
+            tags.append(f"BD({lb}D)")
+
+    if cfg["chk_about_bd"]:
+        ok = (prev_low <= c <= prev_low * 1.02)
+        rule_results.append(ok)
+        if ok:
+            tags.append(f"NearBD({lb}D)")
+
+    if cfg["chk_hh_hl"] and len(df_1d) >= 20:
+        h_now, h_prev = float(high.tail(5).max()), float(high.iloc[-15:-5].max())
+        l_now, l_prev = float(low.tail(5).min()), float(low.iloc[-15:-5].min())
+        ok = (h_now > h_prev) and (l_now > l_prev)
+        rule_results.append(ok)
+        if ok:
+            tags.append("HH/HL")
+
+    # 3. Custom Volume Spike
+    if cfg["chk_vol_spike"]:
+        v_period = max(2, int(cfg["vol_period"]))
+        v_mult = float(cfg["vol_mult"])
+        v_avg = float(vol.iloc[-(v_period + 1) : -1].mean()) if len(vol) > v_period else float(vol.mean())
+        v_now = float(vol.iloc[-1])
+        ok = (v_avg > 0) and (v_now >= v_mult * v_avg)
+        rule_results.append(ok)
+        if ok:
+            tags.append(f"Vol {v_now / v_avg:.1f}x")
+
+    # Check non-RSI rules first (short-circuit before fetching extra timeframes)
+    if rule_results:
+        passed_core = all(rule_results) if cfg["match_mode"] == "ALL" else any(rule_results)
+        if not passed_core:
             return False, ""
 
-    if not selected_presets:
-        tag = f"1D RSI {d_rsi:.1f}" + (f" | 1W RSI {w_rsi:.1f}" if w_rsi is not None else "")
-        return True, tag
+    # 4. Multi-Timeframe RSI (1H, 1D, 1W, 1M) — all enabled RSI filters must pass
+    rsi_tags = []
+    tf_map = [
+        ("1H", "60m", "30d", cfg["rsi_1h"]),
+        ("1D", "1d", "1y", cfg["rsi_1d"]),
+        ("1W", "1wk", "3y", cfg["rsi_1w"]),
+        ("1M", "1mo", "10y", cfg["rsi_1m"]),
+    ]
+    for label, interval, period, rcfg in tf_map:
+        if not rcfg["enabled"]:
+            continue
+        df_tf = df_1d if label == "1D" else fetch_ohlcv(symbol, interval, period)
+        if df_tf.empty or len(df_tf) < 16:
+            return False, ""
+        val = float(compute_rsi(df_tf["Close"], 14).iloc[-1])
+        if not (rcfg["min"] <= val <= rcfg["max"]):
+            return False, ""
+        rsi_tags.append(f"{label} RSI {val:.1f}")
 
-    c = float(close.iloc[-1])
-    e22, e50, e200 = float(ema22.iloc[-1]), float(ema50.iloc[-1]), float(ema200.iloc[-1])
-    vol_avg = float(vol.tail(20).mean()) if len(vol) >= 20 else float(vol.mean())
-    vol_now = float(vol.iloc[-1])
-
-    results = []
-    matched_names = []
-
-    for rule in selected_presets:
-        ok = False
-        if rule == "Bullish Trend (EMA22>50>200)":
-            ok = c > e22 > e50 > e200
-        elif rule == "Volume Breakout (20D High + Vol>1.5x)":
-            high20 = float(df_1d["High"].iloc[-21:-1].max())
-            ok = c > high20 and vol_now > 1.5 * vol_avg
-        elif rule == "Pullback to EMA22":
-            ok = (e22 > e50) and (abs(c - e22) / e22 <= 0.025)
-        elif rule == "Trend Reversal (HH/HL)":
-            h_now = float(df_1d["High"].tail(5).max())
-            h_prev = float(df_1d["High"].iloc[-15:-5].max())
-            l_now = float(df_1d["Low"].tail(5).min())
-            l_prev = float(df_1d["Low"].iloc[-15:-5].min())
-            ok = (h_now > h_prev) and (l_now > l_prev) and (c > e22)
-        elif rule == "Bearish Breakdown (Price<EMA22<50)":
-            ok = c < e22 < e50
-
-        results.append(ok)
-        if ok:
-            matched_names.append(rule.split(" (")[0])
-
-    passed = all(results) if match_mode == "ALL" else any(results)
-    if not passed:
-        return False, ""
-
-    rsi_txt = f"1D RSI {d_rsi:.1f}" + (f" | 1W {w_rsi:.1f}" if w_rsi is not None else "")
-    return True, f"{', '.join(matched_names)} | {rsi_txt}"
+    summary = " • ".join(tags + rsi_tags) if (tags or rsi_tags) else "Matched"
+    return True, summary
 
 
 # ==============================================================================
@@ -233,7 +290,7 @@ def fetch_latest_nse_op_bytes(max_lookback_days: int = 7):
 
     raise RuntimeError(
         "Auto-fetch blocked or report not published yet. "
-        "Download 'F&O Market Activity Report' from nseindia.com/all-reports-derivatives and tap 'Upload ZIP / CSV'."
+        "Download 'F&O Market Activity Report' from nseindia.com/all-reports-derivatives and tap 'Upload ZIP/CSV'."
     )
 
 
@@ -339,7 +396,7 @@ def parse_op_csv_to_oi_summary(csv_bytes: bytes, target_symbols: list[str]):
 
 
 # ==============================================================================
-# 4. MULTI-TIMEFRAME CHART ENGINE (VOLUME ON EVERY TIMEFRAME + EMA + S/R + OI)
+# 4. MULTI-TIMEFRAME CHART ENGINE (EXACT PERFECT CHART VIEW + CUSTOM EMAs)
 # ==============================================================================
 def fetch_ohlcv(symbol: str, interval: str, period: str) -> pd.DataFrame:
     ticker = to_yf_ticker(symbol)
@@ -377,6 +434,7 @@ def plot_tf_panel(
     title: str,
     ce_wall=None,
     pe_wall=None,
+    ema_periods=(22, 50, 200),
     show_ema=True,
     show_sr=True,
     dark_mode=True,
@@ -396,10 +454,6 @@ def plot_tf_panel(
         return
 
     df_full_close = df["Close"]
-    ema22_full = df_full_close.ewm(span=22, adjust=False).mean()
-    ema50_full = df_full_close.ewm(span=50, adjust=False).mean()
-    ema200_full = df_full_close.ewm(span=200, adjust=False).mean()
-
     df = df.tail(90).reset_index()
     n = len(df)
     x = np.arange(n)
@@ -412,10 +466,11 @@ def plot_tf_panel(
         ax_p.add_patch(Rectangle((i - 0.31, min(o[i], c[i])), 0.62, bh, facecolor=col, edgecolor=col, zorder=3))
 
     if show_ema:
-        ax_p.plot(x, ema22_full.tail(n).values, color="#38bdf8", linewidth=1.2, label="EMA 22", zorder=4)
-        ax_p.plot(x, ema50_full.tail(n).values, color="#f59e0b", linewidth=1.1, label="EMA 50", zorder=4)
-        if len(df_full_close) >= 200:
-            ax_p.plot(x, ema200_full.tail(n).values, color="#c084fc", linewidth=1.1, label="EMA 200", zorder=4)
+        ema_colors = ["#38bdf8", "#f59e0b", "#c084fc"]
+        for p, col_e in zip(ema_periods, ema_colors):
+            if p >= 2 and len(df_full_close) >= min(p, 20):
+                e_vals = df_full_close.ewm(span=p, adjust=False).mean().tail(n).values
+                ax_p.plot(x, e_vals, color=col_e, linewidth=1.2, label=f"EMA {p}", zorder=4)
 
     if show_sr and n >= 20:
         res_lvl = float(np.max(h[-30:]))
@@ -468,6 +523,7 @@ def generate_chart_png_bytes(
     ce_wall=None,
     pe_wall=None,
     include_monthly=False,
+    ema_periods=(22, 50, 200),
     show_ema=True,
     show_sr=True,
     dark_mode=True,
@@ -500,7 +556,8 @@ def generate_chart_png_bytes(
         df = fetch_ohlcv(symbol, interval, period)
         plot_tf_panel(
             axes[idx * 2], axes[idx * 2 + 1], df, label,
-            ce_wall=ce_wall, pe_wall=pe_wall, show_ema=show_ema, show_sr=show_sr, dark_mode=dark_mode,
+            ce_wall=ce_wall, pe_wall=pe_wall, ema_periods=ema_periods,
+            show_ema=show_ema, show_sr=show_sr, dark_mode=dark_mode,
         )
 
     plt.subplots_adjust(left=0.04, right=0.91, top=0.955, bottom=0.03)
@@ -511,7 +568,7 @@ def generate_chart_png_bytes(
 
 
 # ==============================================================================
-# 5. FLET MOBILE-SAFE UI (NO ft.Tabs COLLAPSE BUG)
+# 5. FLET MOBILE-SAFE UI
 # ==============================================================================
 def main(page: ft.Page):
     page.title = "NSE Trending OI"
@@ -540,6 +597,16 @@ def main(page: ft.Page):
     chart_loader = ft.ProgressRing(visible=False, width=22, height=22)
     shortlist_badge = ft.Text("Shortlisted: 0", size=12, weight=ft.FontWeight.BOLD, color=ft.Colors.GREEN_300)
 
+    def get_active_ema_periods():
+        try:
+            return (
+                int(ema1_period.value or 22),
+                int(ema2_period.value or 50),
+                int(ema3_period.value or 200),
+            )
+        except Exception:
+            return (22, 50, 200)
+
     def show_chart(symbol: str, ce_wall=None, pe_wall=None, note: str = ""):
         chart_loader.visible = True
         chart_img.visible = False
@@ -553,6 +620,7 @@ def main(page: ft.Page):
                     ce_wall=ce_wall,
                     pe_wall=pe_wall,
                     include_monthly=state["include_monthly"],
+                    ema_periods=get_active_ema_periods(),
                     show_ema=state["show_ema"],
                     show_sr=state["show_sr"],
                     dark_mode=state["dark_chart"],
@@ -612,7 +680,7 @@ def main(page: ft.Page):
         page.update()
 
     # ==========================================================================
-    # VIEW 1: FULL NSE TRENDING SCREENER
+    # VIEW 1: PRO FLEXIBLE NSE TRENDING SCREENER
     # ==========================================================================
     universe_dd = ft.Dropdown(
         label="NSE Universe",
@@ -630,35 +698,163 @@ def main(page: ft.Page):
         ],
     )
     match_mode_dd = ft.Dropdown(
-        label="Match",
-        value="ANY",
-        width=105,
-        options=[ft.dropdown.Option("ANY"), ft.dropdown.Option("ALL")],
+        label="Rule Logic",
+        value="ALL",
+        width=115,
+        options=[ft.dropdown.Option("ALL"), ft.dropdown.Option("ANY")],
     )
     custom_tickers_tf = ft.TextField(label="Custom Tickers (comma-separated)", hint_text="RELIANCE, TCS, SBIN")
+    start_num_tf = ft.TextField(label="Start #", value="1", width=90)
+    batch_size_tf = ft.TextField(label="Batch Size", value="20", width=105)
 
-    preset_checks = [
-        ft.Checkbox(label="Bullish Trend (EMA22>50>200)", value=True),
-        ft.Checkbox(label="Volume Breakout (20D High + Vol>1.5x)", value=False),
-        ft.Checkbox(label="Pullback to EMA22", value=False),
-        ft.Checkbox(label="Trend Reversal (HH/HL)", value=False),
-        ft.Checkbox(label="Bearish Breakdown (Price<EMA22<50)", value=False),
-    ]
+    # --- A. Custom EMA Controls (Check + Period + Above/Below) ---
+    ema1_chk = ft.Checkbox(label="EMA 1", value=True)
+    ema1_period = ft.TextField(label="Period", value="22", width=75)
+    ema1_cond = ft.Dropdown(label="Price", value="Above", width=105, options=[ft.dropdown.Option("Above"), ft.dropdown.Option("Below")])
 
-    start_num_tf = ft.TextField(label="Start #", value="1", width=80)
-    batch_size_tf = ft.TextField(label="Batch", value="20", width=80)
-    d_rsi_min_tf = ft.TextField(label="1D RSI >=", value="0", width=85)
-    d_rsi_max_tf = ft.TextField(label="1D RSI <=", value="100", width=85)
-    w_rsi_min_tf = ft.TextField(label="1W RSI >=", value="0", width=85)
-    w_rsi_max_tf = ft.TextField(label="1W RSI <=", value="100", width=85)
+    ema2_chk = ft.Checkbox(label="EMA 2", value=False)
+    ema2_period = ft.TextField(label="Period", value="50", width=75)
+    ema2_cond = ft.Dropdown(label="Price", value="Above", width=105, options=[ft.dropdown.Option("Above"), ft.dropdown.Option("Below")])
+
+    ema3_chk = ft.Checkbox(label="EMA 3", value=True)
+    ema3_period = ft.TextField(label="Period", value="200", width=75)
+    ema3_cond = ft.Dropdown(label="Price", value="Above", width=105, options=[ft.dropdown.Option("Above"), ft.dropdown.Option("Below")])
+
+    ema_tile = ft.ExpansionTile(
+        title=ft.Text("Custom EMA Rules (Above / Below)", weight=ft.FontWeight.BOLD, size=13),
+        subtitle=ft.Text("Mix & match any EMA period (e.g., >200 EMA & <22 EMA)", size=11, color=ft.Colors.BLUE_GREY_300),
+        initially_expanded=True,
+        controls=[
+            ft.Container(
+                padding=8,
+                content=ft.Column(
+                    [
+                        ft.Row([ema1_chk, ema1_period, ema1_cond], wrap=True),
+                        ft.Row([ema2_chk, ema2_period, ema2_cond], wrap=True),
+                        ft.Row([ema3_chk, ema3_period, ema3_cond], wrap=True),
+                    ],
+                    spacing=6,
+                ),
+            )
+        ],
+    )
+
+    # --- B. Multi-Timeframe RSI (1H, 1D, 1W, 1M) ---
+    rsi_1h_chk = ft.Checkbox(label="1H RSI", value=False)
+    rsi_1h_min = ft.TextField(label="Min", value="55", width=75)
+    rsi_1h_max = ft.TextField(label="Max", value="100", width=75)
+
+    rsi_1d_chk = ft.Checkbox(label="1D RSI", value=False)
+    rsi_1d_min = ft.TextField(label="Min", value="55", width=75)
+    rsi_1d_max = ft.TextField(label="Max", value="100", width=75)
+
+    rsi_1w_chk = ft.Checkbox(label="1W RSI", value=False)
+    rsi_1w_min = ft.TextField(label="Min", value="55", width=75)
+    rsi_1w_max = ft.TextField(label="Max", value="100", width=75)
+
+    rsi_1m_chk = ft.Checkbox(label="1M RSI", value=False)
+    rsi_1m_min = ft.TextField(label="Min", value="55", width=75)
+    rsi_1m_max = ft.TextField(label="Max", value="100", width=75)
+
+    rsi_tile = ft.ExpansionTile(
+        title=ft.Text("Multi-Timeframe RSI (1H / 1D / 1W / 1M)", weight=ft.FontWeight.BOLD, size=13),
+        subtitle=ft.Text("Check any timeframe to filter by Min/Max RSI", size=11, color=ft.Colors.BLUE_GREY_300),
+        initially_expanded=False,
+        controls=[
+            ft.Container(
+                padding=8,
+                content=ft.Column(
+                    [
+                        ft.Row([rsi_1h_chk, rsi_1h_min, rsi_1h_max], wrap=True),
+                        ft.Row([rsi_1d_chk, rsi_1d_min, rsi_1d_max], wrap=True),
+                        ft.Row([rsi_1w_chk, rsi_1w_min, rsi_1w_max], wrap=True),
+                        ft.Row([rsi_1m_chk, rsi_1m_min, rsi_1m_max], wrap=True),
+                    ],
+                    spacing=6,
+                ),
+            )
+        ],
+    )
+
+    # --- C. Breakout, Breakdown & Consolidation ---
+    lookback_dd = ft.Dropdown(
+        label="Consolidation / High-Low Lookback",
+        value="3M (63 Days)",
+        options=[ft.dropdown.Option(k) for k in LOOKBACK_BARS.keys()],
+    )
+    chk_breakout = ft.Checkbox(label="Breakout (Price > Lookback High)", value=False)
+    chk_about_bo = ft.Checkbox(label="About to Breakout (Within 2% of High)", value=False)
+    chk_tight_consol = ft.Checkbox(label="Tight Consolidation (<15% Range, Near Top)", value=False)
+    chk_breakdown = ft.Checkbox(label="Breakdown (Price < Lookback Low)", value=False)
+    chk_about_bd = ft.Checkbox(label="About to Breakdown (Within 2% of Low)", value=False)
+    chk_hh_hl = ft.Checkbox(label="Trend Reversal (Higher High / Higher Low)", value=False)
+
+    bo_tile = ft.ExpansionTile(
+        title=ft.Text("Breakout / Breakdown & Consolidation", weight=ft.FontWeight.BOLD, size=13),
+        subtitle=ft.Text("1M / 3M / 6M / 1Y consolidation & breakout sub-options", size=11, color=ft.Colors.BLUE_GREY_300),
+        initially_expanded=False,
+        controls=[
+            ft.Container(
+                padding=8,
+                content=ft.Column(
+                    [lookback_dd, chk_breakout, chk_about_bo, chk_tight_consol, chk_breakdown, chk_about_bd, chk_hh_hl],
+                    spacing=4,
+                ),
+            )
+        ],
+    )
+
+    # --- D. Volume Spike Filter ---
+    chk_vol_spike = ft.Checkbox(label="Enable Sudden Volume Spike", value=False)
+    vol_mult_tf = ft.TextField(label="Spike (x Avg)", value="1.5", width=110)
+    vol_period_tf = ft.TextField(label="Avg Days", value="20", width=100)
+
+    vol_tile = ft.ExpansionTile(
+        title=ft.Text("Volume Spike Filter", weight=ft.FontWeight.BOLD, size=13),
+        subtitle=ft.Text("Custom multiplier vs 20-day / 30-day average volume", size=11, color=ft.Colors.BLUE_GREY_300),
+        initially_expanded=False,
+        controls=[
+            ft.Container(
+                padding=8,
+                content=ft.Column(
+                    [chk_vol_spike, ft.Row([vol_mult_tf, vol_period_tf], wrap=True)],
+                    spacing=6,
+                ),
+            )
+        ],
+    )
 
     monthly_sw = ft.Switch(label="1M Chart", value=False, on_change=lambda e: state.update({"include_monthly": e.control.value}))
     ema_sw = ft.Switch(label="EMAs", value=True, on_change=lambda e: state.update({"show_ema": e.control.value}))
-    sr_sw = ft.Switch(label="S/R Lines", value=True, on_change=lambda e: state.update({"show_sr": e.control.value}))
+    sr_sw = ft.Switch(label="S/R", value=True, on_change=lambda e: state.update({"show_sr": e.control.value}))
     dark_sw = ft.Switch(label="Dark", value=True, on_change=lambda e: state.update({"dark_chart": e.control.value}))
 
-    scan_status = ft.Text("Ready to scan Nifty 50 / 100 / Midcap / Smallcap / 500 / 750 / All NSE.", size=12, color=ft.Colors.BLUE_GREY_300)
+    scan_status = ft.Text("Ready to scan with your custom rules.", size=12, color=ft.Colors.BLUE_GREY_300)
     scan_loader = ft.ProgressRing(visible=False, width=20, height=20)
+
+    def build_scan_config():
+        return {
+            "match_mode": match_mode_dd.value,
+            "emas": [
+                {"enabled": ema1_chk.value, "period": int(ema1_period.value or 22), "cond": ema1_cond.value},
+                {"enabled": ema2_chk.value, "period": int(ema2_period.value or 50), "cond": ema2_cond.value},
+                {"enabled": ema3_chk.value, "period": int(ema3_period.value or 200), "cond": ema3_cond.value},
+            ],
+            "rsi_1h": {"enabled": rsi_1h_chk.value, "min": float(rsi_1h_min.value or 0), "max": float(rsi_1h_max.value or 100)},
+            "rsi_1d": {"enabled": rsi_1d_chk.value, "min": float(rsi_1d_min.value or 0), "max": float(rsi_1d_max.value or 100)},
+            "rsi_1w": {"enabled": rsi_1w_chk.value, "min": float(rsi_1w_min.value or 0), "max": float(rsi_1w_max.value or 100)},
+            "rsi_1m": {"enabled": rsi_1m_chk.value, "min": float(rsi_1m_min.value or 0), "max": float(rsi_1m_max.value or 100)},
+            "lookback_bars": LOOKBACK_BARS.get(lookback_dd.value, 63),
+            "chk_breakout": chk_breakout.value,
+            "chk_about_bo": chk_about_bo.value,
+            "chk_tight_consol": chk_tight_consol.value,
+            "chk_breakdown": chk_breakdown.value,
+            "chk_about_bd": chk_about_bd.value,
+            "chk_hh_hl": chk_hh_hl.value,
+            "chk_vol_spike": chk_vol_spike.value,
+            "vol_mult": float(vol_mult_tf.value or 1.5),
+            "vol_period": int(vol_period_tf.value or 20),
+        }
 
     def on_run_scan(e):
         scan_loader.visible = True
@@ -667,22 +863,17 @@ def main(page: ft.Page):
 
         def worker():
             try:
+                cfg = build_scan_config()
                 all_syms = fetch_universe_symbols(universe_dd.value, custom_tickers_tf.value)
                 start_i = max(0, int(start_num_tf.value or 1) - 1)
                 b_size = max(1, int(batch_size_tf.value or 20))
-                d_min, d_max = float(d_rsi_min_tf.value or 0), float(d_rsi_max_tf.value or 100)
-                w_min, w_max = float(w_rsi_min_tf.value or 0), float(w_rsi_max_tf.value or 100)
-                chosen = [cb.label for cb in preset_checks if cb.value]
                 batch = all_syms[start_i : start_i + b_size]
 
                 matches = []
-                need_weekly = (w_min > 0 or w_max < 100)
                 for idx, sym in enumerate(batch, 1):
-                    scan_status.value = f"Scanning {idx}/{len(batch)}: {sym} (Total: {len(all_syms)})..."
+                    scan_status.value = f"Scanning {idx}/{len(batch)}: {sym} (Universe: {len(all_syms)})..."
                     page.update()
-                    df_1d = fetch_ohlcv(sym, "1d", "1y")
-                    df_1w = fetch_ohlcv(sym, "1wk", "3y") if need_weekly else pd.DataFrame()
-                    ok, note = evaluate_stock_rules(df_1d, df_1w, chosen, match_mode_dd.value, d_min, d_max, w_min, w_max)
+                    ok, note = evaluate_flexible_rules(sym, cfg)
                     if ok:
                         matches.append((sym, note))
 
@@ -701,16 +892,16 @@ def main(page: ft.Page):
 
     screener_view = ft.Column(
         visible=True,
-        spacing=10,
+        spacing=8,
         controls=[
             ft.Row([universe_dd, match_mode_dd]),
             custom_tickers_tf,
-            ft.Text("Strategy Presets:", size=13, weight=ft.FontWeight.BOLD),
-            ft.Column(preset_checks, spacing=2),
-            ft.Text("Batch & Multi-Timeframe RSI Filters:", size=13, weight=ft.FontWeight.BOLD),
-            ft.Row([start_num_tf, batch_size_tf, d_rsi_min_tf, d_rsi_max_tf, w_rsi_min_tf, w_rsi_max_tf], wrap=True),
-            ft.Row([monthly_sw, ema_sw, sr_sw, dark_sw], wrap=True),
-            ft.Row([ft.ElevatedButton("Run Batch Scan", icon=ft.Icons.PLAY_ARROW, on_click=on_run_scan), scan_loader]),
+            ft.Row([start_num_tf, batch_size_tf, monthly_sw, ema_sw, sr_sw, dark_sw], wrap=True),
+            ema_tile,
+            rsi_tile,
+            bo_tile,
+            vol_tile,
+            ft.Row([ft.ElevatedButton("Run Batch Scan", icon=ft.Icons.PLAY_ARROW, bgcolor="#2563eb", color="#fff", on_click=on_run_scan), scan_loader]),
             scan_status,
         ],
     )
@@ -729,7 +920,7 @@ def main(page: ft.Page):
         ],
     )
     oi_custom_tf = ft.TextField(label="Custom F&O Symbol", hint_text="e.g. RELIANCE")
-    oi_status = ft.Text("On-demand: Tap 'Auto-Fetch NSE Report' or upload foDDMMYYYY.zip / opDDMMYYYY.csv.", size=12, color=ft.Colors.AMBER_300)
+    oi_status = ft.Text("On-demand: Tap 'Auto-Fetch NSE' or upload foDDMMYYYY.zip / opDDMMYYYY.csv.", size=12, color=ft.Colors.AMBER_300)
     oi_loader = ft.ProgressRing(visible=False, width=20, height=20)
     oi_cards = ft.Column(spacing=8)
 
@@ -864,7 +1055,7 @@ def main(page: ft.Page):
         ],
     )
 
-    # --- Top Mode Switcher (Replaces ft.Tabs so Android never collapses height) ---
+    # --- Top Mode Switcher ---
     btn_screener = ft.ElevatedButton("NSE Screener", icon=ft.Icons.TRENDING_UP, bgcolor="#2563eb", color="#ffffff", expand=True)
     btn_oi = ft.OutlinedButton("Smart Money OI", icon=ft.Icons.RADAR, expand=True)
 
