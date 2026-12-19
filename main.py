@@ -14,19 +14,37 @@ import pandas as pd
 import requests
 import yfinance as yf
 from matplotlib.patches import Rectangle
+from PIL import Image as PILImage
 
 matplotlib.use("Agg")
 
 # ==============================================================================
-# 1. SYMBOL UNIVERSE & TICKER MAPPING (From Article's Major F&O List)
+# 1. NSE INDEX & EQUITY UNIVERSES (EARLIER FUNCTIONALITY INTACT)
 # ==============================================================================
-INDICES_LIST = [
-    "NIFTY",
-    "BANKNIFTY",
-    "FINNIFTY",
-    "MIDCPNIFTY",
-    "NIFTYNXT50",
-]
+NSE_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/130.0.0.0 Safari/537.36"
+    ),
+    "Accept": "*/*",
+    "Referer": "https://www.nseindia.com/",
+}
+
+UNIVERSE_URLS = {
+    "NIFTY 50": "https://nsearchives.nseindia.com/content/indices/ind_nifty50list.csv",
+    "NIFTY 100": "https://nsearchives.nseindia.com/content/indices/ind_nifty100list.csv",
+    "NIFTY MIDCAP 150": "https://nsearchives.nseindia.com/content/indices/ind_niftymidcap150list.csv",
+    "NIFTY SMALLCAP 250": "https://nsearchives.nseindia.com/content/indices/ind_niftysmallcap250list.csv",
+    "NIFTY 500": "https://nsearchives.nseindia.com/content/indices/ind_nifty500list.csv",
+    "NIFTY 750 / TOTAL MARKET": "https://nsearchives.nseindia.com/content/indices/ind_niftytotalmarket_list.csv",
+    "ALL NSE STOCKS": "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv",
+}
+
+UNIVERSE_CACHE: dict[str, list[str]] = {}
+
+# Smart Money F&O Universe (Tab 2 On-Demand)
+INDICES_LIST = ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50"]
 
 MAJOR_FNO_STOCKS = [
     "ADANIENT", "AMBUJACEM", "ASHOKLEY", "AUBANK", "AXISBANK",
@@ -40,7 +58,7 @@ MAJOR_FNO_STOCKS = [
     "TMPV", "UNIONBANK",
 ]
 
-ALL_ARTICLE_SYMBOLS = INDICES_LIST + MAJOR_FNO_STOCKS
+ALL_ARTICLE_FNO_SYMBOLS = INDICES_LIST + MAJOR_FNO_STOCKS
 
 INDEX_YF_MAP = {
     "NIFTY": "^NSEI",
@@ -60,40 +78,120 @@ def to_yf_ticker(symbol: str) -> str:
     return f"{sym}.NS"
 
 
+def fetch_universe_symbols(universe_name: str, custom_text: str = "") -> list[str]:
+    """Fetches constituent symbols for Nifty 50/100/Midcap/Smallcap/500/750/All NSE or Custom."""
+    if universe_name == "CUSTOM TICKERS":
+        syms = [s.strip().upper() for s in re.split(r"[,\s\n]+", custom_text) if s.strip()]
+        return list(dict.fromkeys(syms))
+
+    if universe_name in UNIVERSE_CACHE:
+        return UNIVERSE_CACHE[universe_name]
+
+    url = UNIVERSE_URLS[universe_name]
+    resp = requests.get(url, headers=NSE_HEADERS, timeout=20)
+    resp.raise_for_status()
+    df = pd.read_csv(io.BytesIO(resp.content))
+    df.columns = [str(c).strip().upper() for c in df.columns]
+
+    sym_col = next((c for c in df.columns if c in ("SYMBOL", "TCKRSYMB")), df.columns[0])
+    # Filter to EQ series if EQUITY_L.csv
+    if "SERIES" in df.columns:
+        df = df[df["SERIES"].astype(str).str.strip().str.upper() == "EQ"]
+
+    symbols = (
+        df[sym_col]
+        .dropna()
+        .astype(str)
+        .str.strip()
+        .str.upper()
+        .tolist()
+    )
+    symbols = [s for s in symbols if s and s != "NAN"]
+    UNIVERSE_CACHE[universe_name] = symbols
+    return symbols
+
+
 # ==============================================================================
-# 2. NSE F&O MARKET ACTIVITY REPORT (opddmmyyyy.csv) FETCHER & PARSER
+# 2. TECHNICAL INDICATORS & SCREENER LOGIC (TAB 1)
 # ==============================================================================
-NSE_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/130.0.0.0 Safari/537.36"
-    ),
-    "Accept": "*/*",
-    "Referer": "https://www.nseindia.com/all-reports-derivatives",
-}
+def compute_rsi(series: pd.Series, period: int = 14) -> pd.Series:
+    delta = series.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1 / period, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1 / period, adjust=False).mean()
+    rs = gain / loss.replace(0, np.nan)
+    return 100 - (100 / (1 + rs))
+
+
+def evaluate_stock_preset(df_1d: pd.DataFrame, preset: str, rsi_min: float, rsi_max: float) -> tuple[bool, str]:
+    if df_1d.empty or len(df_1d) < 55:
+        return False, ""
+    close = df_1d["Close"]
+    vol = df_1d["Volume"]
+    ema22 = close.ewm(span=22, adjust=False).mean()
+    ema50 = close.ewm(span=50, adjust=False).mean()
+    ema200 = close.ewm(span=200, adjust=False).mean() if len(close) >= 200 else ema50
+    rsi_val = float(compute_rsi(close, 14).iloc[-1])
+
+    if not (rsi_min <= rsi_val <= rsi_max):
+        return False, ""
+
+    c = float(close.iloc[-1])
+    e22 = float(ema22.iloc[-1])
+    e50 = float(ema50.iloc[-1])
+    e200 = float(ema200.iloc[-1])
+    vol_avg = float(vol.tail(20).mean()) if len(vol) >= 20 else float(vol.mean())
+    vol_now = float(vol.iloc[-1])
+
+    if preset == "ALL (No Filter)":
+        return True, f"RSI {rsi_val:.1f}"
+    if preset == "Bullish Trend (Price > EMA22 > EMA50 > EMA200)":
+        ok = c > e22 > e50 > e200
+        return ok, f"Trend | RSI {rsi_val:.1f}"
+    if preset == "Volume Breakout (20D High + Vol > 1.5x)":
+        high20 = float(df_1d["High"].iloc[-21:-1].max())
+        ok = c > high20 and vol_now > 1.5 * vol_avg
+        return ok, f"Breakout | RSI {rsi_val:.1f}"
+    if preset == "Pullback to EMA22 (Uptrend)":
+        ok = (e22 > e50) and (abs(c - e22) / e22 <= 0.02)
+        return ok, f"Pullback | RSI {rsi_val:.1f}"
+    if preset == "Bearish Breakdown (Price < EMA22 < EMA50)":
+        ok = c < e22 < e50
+        return ok, f"Breakdown | RSI {rsi_val:.1f}"
+    return True, f"RSI {rsi_val:.1f}"
+
+
+# ==============================================================================
+# 3. SMART MONEY OI REPORT FETCHER & PARSER (TAB 2 ON-DEMAND)
+# ==============================================================================
+def extract_op_csv_from_zip(zip_bytes: bytes):
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+        op_files = [
+            info for info in zf.infolist()
+            if info.filename.lower().endswith(".csv")
+            and os.path.basename(info.filename).lower().startswith("op")
+        ]
+        if not op_files:
+            op_files = [info for info in zf.infolist() if info.filename.lower().endswith(".csv")]
+        if not op_files:
+            return None, None
+        largest = max(op_files, key=lambda x: x.file_size)
+        return zf.read(largest.filename), os.path.basename(largest.filename)
 
 
 def fetch_latest_nse_op_bytes(max_lookback_days: int = 7):
-    """
-    Auto-downloads the latest available F&O Market Activity Report zip
-    (foDDMMYYYY.zip) from NSE archives and extracts the largest opDDMMYYYY.csv.
-    Returns (csv_bytes, date_str_ddmmyyyy, source_filename).
-    """
     session = requests.Session()
     session.headers.update(NSE_HEADERS)
     today = datetime.date.today()
 
     for delta in range(max_lookback_days):
         dt = today - datetime.timedelta(days=delta)
-        if dt.weekday() >= 5:  # Skip Saturday/Sunday
+        if dt.weekday() >= 5:
             continue
         ddmmyyyy = dt.strftime("%d%m%Y")
-        urls = [
+        for url in [
             f"https://nsearchives.nseindia.com/archives/fo/mkt/fo{ddmmyyyy}.zip",
             f"https://archives.nseindia.com/archives/fo/mkt/fo{ddmmyyyy}.zip",
-        ]
-        for url in urls:
+        ]:
             try:
                 resp = session.get(url, timeout=15)
                 if resp.status_code == 200 and len(resp.content) > 1000:
@@ -104,57 +202,26 @@ def fetch_latest_nse_op_bytes(max_lookback_days: int = 7):
                 continue
 
     raise RuntimeError(
-        "Could not auto-download from NSE (NSE may be blocking this IP or today's report is not yet published). "
-        "Download 'F&O Market Activity Report' from nseindia.com/all-reports-derivatives and use 'Upload ZIP / CSV'."
+        "Auto-fetch blocked or report not published yet. "
+        "Download 'F&O Market Activity Report' from nseindia.com/all-reports-derivatives and tap 'Upload ZIP / CSV'."
     )
 
 
-def extract_op_csv_from_zip(zip_bytes: bytes):
-    """Extracts the opddmmyyyy.csv (largest options file) from foDDMMYYYY.zip."""
-    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
-        op_files = [
-            info for info in zf.infolist()
-            if info.filename.lower().endswith(".csv")
-            and os.path.basename(info.filename).lower().startswith("op")
-        ]
-        if not op_files:
-            # Fallback: pick largest CSV in zip
-            op_files = [info for info in zf.infolist() if info.filename.lower().endswith(".csv")]
-        if not op_files:
-            return None, None
-        largest = max(op_files, key=lambda x: x.file_size)
-        return zf.read(largest.filename), os.path.basename(largest.filename)
-
-
 def parse_op_csv_to_oi_summary(csv_bytes: bytes, target_symbols: list[str]):
-    """
-    Replicates the article's exact data workflow:
-    1. Deletes last summary row if malformed/total.
-    2. Splits OPTIDX above OPTSTK, CE above PE, sorts by OI (Column J) descending.
-    3. Extracts earliest expiry's Highest Call (CE) OI Strike & Highest Put (PE) OI Strike.
-    Returns (summary_df, full_sorted_df).
-    """
     df = pd.read_csv(io.BytesIO(csv_bytes))
     df.columns = [str(c).strip().upper() for c in df.columns]
-
-    # Drop last row (as specified in article instructions)
     if len(df) > 1:
         df = df.iloc[:-1].copy()
 
-    # Format A: Standard opddmmyyyy.csv with CONTRACT_D in Column A and OI in Column J
     col0 = df.columns[0]
     if "CONTRACT" in col0 or df[col0].astype(str).str.contains("OPTIDX|OPTSTK", case=False, na=False).any():
-        # Column J is 0-indexed column 9; fallback to any column containing 'OI'
-        oi_col = df.columns[9] if len(df.columns) > 9 else next(
-            (c for c in df.columns if "OI" in c), df.columns[-1]
-        )
+        oi_col = df.columns[9] if len(df.columns) > 9 else next((c for c in df.columns if "OI" in c), df.columns[-1])
         pattern = re.compile(
             r"^(OPTIDX|OPTSTK)\s*([A-Z0-9&\-]+?)\s*(\d{2}-[A-Z]{3}-\d{4})\s*(CE|PE)\s*([\d\.]+)$",
             re.IGNORECASE,
         )
-
-        parsed_rows = []
-        for idx, row in df.iterrows():
+        rows = []
+        for _, row in df.iterrows():
             raw = str(row[col0]).strip().upper().replace(" ", "")
             m = pattern.match(raw)
             if not m:
@@ -166,36 +233,31 @@ def parse_op_csv_to_oi_summary(csv_bytes: bytes, target_symbols: list[str]):
                 exp_dt = pd.to_datetime(exp_str, format="%d-%b-%Y", errors="coerce")
             except Exception:
                 continue
-            parsed_rows.append(
+            rows.append(
                 {
                     "INSTRUMENT": inst,
                     "SYMBOL": sym,
                     "EXPIRY": exp_dt,
-                    "EXPIRY_STR": exp_str,
                     "OPT_TYPE": opt_type,
                     "STRIKE": strike_val,
                     "OI_LOTS": oi_val,
                 }
             )
-        clean_df = pd.DataFrame(parsed_rows)
+        clean_df = pd.DataFrame(rows)
     else:
-        # Format B: UDiFF / Standard Bhavcopy columns fallback
         inst_col = next((c for c in df.columns if c in ("INSTRUMENT", "FININSTRMTP")), None)
         sym_col = next((c for c in df.columns if c in ("SYMBOL", "TCKRSYMB")), None)
         exp_col = next((c for c in df.columns if c in ("EXPIRY_DT", "XPRYDT")), None)
         opt_col = next((c for c in df.columns if c in ("OPTION_TYP", "OPTNTP")), None)
         strk_col = next((c for c in df.columns if c in ("STRIKE_PR", "STRKPRIC")), None)
         oi_col = next((c for c in df.columns if c in ("OPEN_INT", "OPNINTRST", "OI_NO_CON")), None)
-
         if not all([inst_col, sym_col, exp_col, opt_col, strk_col, oi_col]):
-            raise ValueError("Unrecognized NSE options CSV format. Please upload opddmmyyyy.csv or foDDMMYYYY.zip.")
-
+            raise ValueError("Unrecognized NSE options CSV format.")
         clean_df = pd.DataFrame(
             {
                 "INSTRUMENT": df[inst_col].astype(str).str.strip().str.upper(),
                 "SYMBOL": df[sym_col].astype(str).str.strip().str.upper(),
                 "EXPIRY": pd.to_datetime(df[exp_col], errors="coerce"),
-                "EXPIRY_STR": df[exp_col].astype(str).str.strip(),
                 "OPT_TYPE": df[opt_col].astype(str).str.strip().str.upper(),
                 "STRIKE": pd.to_numeric(df[strk_col], errors="coerce"),
                 "OI_LOTS": pd.to_numeric(df[oi_col], errors="coerce"),
@@ -204,9 +266,8 @@ def parse_op_csv_to_oi_summary(csv_bytes: bytes, target_symbols: list[str]):
         clean_df = clean_df[clean_df["OPT_TYPE"].isin(["CE", "PE"])].dropna(subset=["EXPIRY", "STRIKE", "OI_LOTS"])
 
     if clean_df.empty:
-        raise ValueError("No valid OPTIDX/OPTSTK option rows found in the file.")
+        raise ValueError("No valid OPTIDX/OPTSTK option rows found.")
 
-    # Sort: OPTIDX above OPTSTK, Symbol A-Z, CE above PE, OI descending
     clean_df["INST_ORDER"] = clean_df["INSTRUMENT"].apply(lambda x: 0 if "IDX" in x else 1)
     clean_df["OPT_ORDER"] = clean_df["OPT_TYPE"].apply(lambda x: 0 if x == "CE" else 1)
     clean_df = clean_df.sort_values(
@@ -214,17 +275,13 @@ def parse_op_csv_to_oi_summary(csv_bytes: bytes, target_symbols: list[str]):
         ascending=[True, True, True, False],
     ).reset_index(drop=True)
 
-    # Extract earliest expiry max CE & max PE for requested symbols
     summary_rows = []
-    target_upper = [s.upper() for s in target_symbols]
-
-    for sym in target_upper:
+    for sym in [s.upper() for s in target_symbols]:
         sub = clean_df[clean_df["SYMBOL"] == sym]
         if sub.empty:
             continue
         earliest_exp = sub["EXPIRY"].min()
         exp_sub = sub[sub["EXPIRY"] == earliest_exp]
-
         ce_sub = exp_sub[exp_sub["OPT_TYPE"] == "CE"].sort_values("OI_LOTS", ascending=False)
         pe_sub = exp_sub[exp_sub["OPT_TYPE"] == "PE"].sort_values("OI_LOTS", ascending=False)
 
@@ -232,7 +289,6 @@ def parse_op_csv_to_oi_summary(csv_bytes: bytes, target_symbols: list[str]):
         max_ce_oi = int(ce_sub.iloc[0]["OI_LOTS"]) if not ce_sub.empty else 0
         max_pe_strike = float(pe_sub.iloc[0]["STRIKE"]) if not pe_sub.empty else None
         max_pe_oi = int(pe_sub.iloc[0]["OI_LOTS"]) if not pe_sub.empty else 0
-
         pcr = round(max_pe_oi / max_ce_oi, 2) if max_ce_oi > 0 else 0.0
         bias = "Bullish Floor" if pcr > 1.15 else ("Bearish Cap" if pcr < 0.85 else "Range-Bound")
 
@@ -249,199 +305,136 @@ def parse_op_csv_to_oi_summary(csv_bytes: bytes, target_symbols: list[str]):
                 "BIAS": bias,
             }
         )
-
-    summary_df = pd.DataFrame(summary_rows)
-    return summary_df, clean_df
+    return pd.DataFrame(summary_rows), clean_df
 
 
 # ==============================================================================
-# 3. MULTI-TIMEFRAME CHART ENGINE (1H, 1D, 1W, Optional 1M) WITH VOLUME ON EVERY CHART
+# 4. MULTI-TIMEFRAME CHART ENGINE (VOLUME ON EVERY TIMEFRAME + OI WALLS)
 # ==============================================================================
 def fetch_ohlcv(symbol: str, interval: str, period: str) -> pd.DataFrame:
-    ticker = to_yf_ticker(symbol)
-    df = yf.download(ticker, period=period, interval=interval, progress=False, auto_adjust=False)
+    df = yf.download(to_yf_ticker(symbol), period=period, interval=interval, progress=False, auto_adjust=False)
     if df is None or df.empty:
         return pd.DataFrame()
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = [c[0] for c in df.columns]
-    needed = ["Open", "High", "Low", "Close", "Volume"]
-    for col in needed:
+    for col in ("Open", "High", "Low", "Close", "Volume"):
         if col not in df.columns:
             df[col] = 0.0
-    df = df[needed].dropna(subset=["Open", "High", "Low", "Close"]).copy()
+    df = df[["Open", "High", "Low", "Close", "Volume"]].dropna(subset=["Open", "High", "Low", "Close"]).copy()
     df["Volume"] = df["Volume"].fillna(0)
     return df
 
 
-def plot_timeframe_with_volume(
-    ax_price,
-    ax_vol,
-    df: pd.DataFrame,
-    title: str,
-    ce_wall: float | None = None,
-    pe_wall: float | None = None,
-    dark_mode: bool = True,
-):
+def plot_tf_panel(ax_p, ax_v, df: pd.DataFrame, title: str, ce_wall=None, pe_wall=None, dark_mode=True):
     bg = "#0f172a" if dark_mode else "#ffffff"
     fg = "#e2e8f0" if dark_mode else "#0f172a"
     grid_c = "#1e293b" if dark_mode else "#e2e8f0"
-    up_c = "#22c55e"
-    dn_c = "#ef4444"
+    up_c, dn_c = "#22c55e", "#ef4444"
 
-    ax_price.set_facecolor(bg)
-    ax_vol.set_facecolor(bg)
+    ax_p.set_facecolor(bg)
+    ax_v.set_facecolor(bg)
 
     if df.empty:
-        ax_price.text(0.5, 0.5, f"{title}: Data unavailable", color=fg, ha="center", va="center", transform=ax_price.transAxes)
-        ax_price.set_xticks([])
-        ax_vol.set_xticks([])
+        ax_p.text(0.5, 0.5, f"{title}: No data", color=fg, ha="center", va="center", transform=ax_p.transAxes)
+        ax_p.set_xticks([])
+        ax_v.set_xticks([])
         return
 
-    # Keep last N bars for crisp mobile readability
     df = df.tail(90).reset_index()
     n = len(df)
     x = np.arange(n)
+    o, h, l, c, v = df["Open"].values, df["High"].values, df["Low"].values, df["Close"].values, df["Volume"].values
 
-    opens = df["Open"].values
-    highs = df["High"].values
-    lows = df["Low"].values
-    closes = df["Close"].values
-    vols = df["Volume"].values
-
-    # Candlesticks
-    width = 0.62
     for i in range(n):
-        c = up_c if closes[i] >= opens[i] else dn_c
-        ax_price.plot([i, i], [lows[i], highs[i]], color=c, linewidth=1.0, zorder=2)
-        body_low = min(opens[i], closes[i])
-        body_h = max(abs(closes[i] - opens[i]), (highs[i] - lows[i]) * 0.02 + 1e-6)
-        ax_price.add_patch(Rectangle((i - width / 2, body_low), width, body_h, facecolor=c, edgecolor=c, zorder=3))
+        col = up_c if c[i] >= o[i] else dn_c
+        ax_p.plot([i, i], [l[i], h[i]], color=col, linewidth=1.0, zorder=2)
+        bh = max(abs(c[i] - o[i]), (h[i] - l[i]) * 0.02 + 1e-6)
+        ax_p.add_patch(Rectangle((i - 0.31, min(o[i], c[i])), 0.62, bh, facecolor=col, edgecolor=col, zorder=3))
 
-    # EMAs (22 & 200 if enough bars)
-    close_s = pd.Series(closes)
+    cs = pd.Series(c)
     if n >= 22:
-        ax_price.plot(x, close_s.ewm(span=22, adjust=False).mean(), color="#38bdf8", linewidth=1.2, label="EMA 22", zorder=4)
+        ax_p.plot(x, cs.ewm(span=22, adjust=False).mean(), color="#38bdf8", linewidth=1.2, zorder=4)
     if n >= 50:
-        ax_price.plot(x, close_s.ewm(span=50, adjust=False).mean(), color="#f59e0b", linewidth=1.1, label="EMA 50", zorder=4)
+        ax_p.plot(x, cs.ewm(span=50, adjust=False).mean(), color="#f59e0b", linewidth=1.1, zorder=4)
 
-    # Smart Money OI Walls (Call Resistance & Put Support)
-    last_close = closes[-1]
-    if ce_wall is not None and ce_wall > 0:
-        ax_price.axhline(ce_wall, color="#f43f5e", linestyle="--", linewidth=1.6, zorder=5)
-        ax_price.text(
-            n - 1, ce_wall, f" MAX CE OI (Cap): {ce_wall:,.0f} ",
-            color="#ffffff", backgroundcolor="#be123c", fontsize=8, fontweight="bold",
-            ha="right", va="bottom", zorder=6,
-        )
-    if pe_wall is not None and pe_wall > 0:
-        ax_price.axhline(pe_wall, color="#10b981", linestyle="--", linewidth=1.6, zorder=5)
-        ax_price.text(
-            n - 1, pe_wall, f" MAX PE OI (Floor): {pe_wall:,.0f} ",
-            color="#ffffff", backgroundcolor="#047857", fontsize=8, fontweight="bold",
-            ha="right", va="top", zorder=6,
-        )
+    if ce_wall and ce_wall > 0:
+        ax_p.axhline(ce_wall, color="#f43f5e", linestyle="--", linewidth=1.6, zorder=5)
+        ax_p.text(n - 1, ce_wall, f" MAX CE OI (Cap): {ce_wall:,.0f} ", color="#fff", backgroundcolor="#be123c", fontsize=8, fontweight="bold", ha="right", va="bottom", zorder=6)
+    if pe_wall and pe_wall > 0:
+        ax_p.axhline(pe_wall, color="#10b981", linestyle="--", linewidth=1.6, zorder=5)
+        ax_p.text(n - 1, pe_wall, f" MAX PE OI (Floor): {pe_wall:,.0f} ", color="#fff", backgroundcolor="#047857", fontsize=8, fontweight="bold", ha="right", va="top", zorder=6)
 
-    # Current Price Tag
-    ax_price.axhline(last_close, color="#94a3b8", linestyle=":", linewidth=0.9)
-    ax_price.set_title(f"{title}  |  LTP: {last_close:,.2f}", color=fg, fontsize=10, fontweight="bold", loc="left", pad=4)
-    ax_price.grid(True, color=grid_c, linestyle="-", linewidth=0.5, alpha=0.8)
-    ax_price.tick_params(colors=fg, labelsize=8)
-    ax_price.yaxis.tick_right()
-    ax_price.set_xlim(-1, n + 1)
-    ax_price.set_xticklabels([])
+    ax_p.axhline(c[-1], color="#94a3b8", linestyle=":", linewidth=0.9)
+    ax_p.set_title(f"{title}  |  LTP: {c[-1]:,.2f}", color=fg, fontsize=10, fontweight="bold", loc="left", pad=4)
+    ax_p.grid(True, color=grid_c, linewidth=0.5, alpha=0.8)
+    ax_p.tick_params(colors=fg, labelsize=8)
+    ax_p.yaxis.tick_right()
+    ax_p.set_xlim(-1, n + 1)
+    ax_p.set_xticklabels([])
 
-    # Dedicated Volume Panel for this timeframe
-    bar_colors = [up_c if closes[i] >= opens[i] else dn_c for i in range(n)]
-    if np.nanmax(vols) > 0:
-        ax_vol.bar(x, vols, width=0.65, color=bar_colors, alpha=0.82, zorder=2)
-        vol_ma = pd.Series(vols).rolling(20, min_periods=1).mean()
-        ax_vol.plot(x, vol_ma, color="#fbbf24", linewidth=1.0, zorder=3)
-        ax_vol.set_ylabel("Vol", color=fg, fontsize=7)
+    # Per-timeframe Volume Bars
+    v_cols = [up_c if c[i] >= o[i] else dn_c for i in range(n)]
+    if np.nanmax(v) > 0:
+        ax_v.bar(x, v, width=0.65, color=v_cols, alpha=0.82, zorder=2)
+        ax_v.plot(x, pd.Series(v).rolling(20, min_periods=1).mean(), color="#fbbf24", linewidth=1.0, zorder=3)
+        ax_v.set_ylabel("Vol", color=fg, fontsize=7)
     else:
-        ax_vol.text(
-            0.5, 0.5, "Volume N/A on Yahoo feed for this index timeframe",
-            color="#94a3b8", fontsize=7.5, ha="center", va="center", transform=ax_vol.transAxes,
-        )
+        ax_v.text(0.5, 0.5, "Index volume N/A on Yahoo feed", color="#94a3b8", fontsize=7.5, ha="center", va="center", transform=ax_v.transAxes)
 
-    ax_vol.grid(True, color=grid_c, linestyle="-", linewidth=0.4, alpha=0.6)
-    ax_vol.tick_params(colors=fg, labelsize=7)
-    ax_vol.yaxis.tick_right()
-    ax_vol.set_xlim(-1, n + 1)
+    ax_v.grid(True, color=grid_c, linewidth=0.4, alpha=0.6)
+    ax_v.tick_params(colors=fg, labelsize=7)
+    ax_v.yaxis.tick_right()
+    ax_v.set_xlim(-1, n + 1)
 
-    # Sparse date ticks on volume axis
     date_col = df.columns[0]
-    tick_positions = np.linspace(0, n - 1, min(6, n), dtype=int)
-    tick_labels = []
-    for pos in tick_positions:
-        val = df[date_col].iloc[pos]
-        if hasattr(val, "strftime"):
-            tick_labels.append(val.strftime("%d %b %H:%M") if "1H" in title else val.strftime("%d %b %y"))
-        else:
-            tick_labels.append(str(val)[:10])
-    ax_vol.set_xticks(tick_positions)
-    ax_vol.set_xticklabels(tick_labels, fontsize=7, color=fg)
+    ticks = np.linspace(0, n - 1, min(6, n), dtype=int)
+    labels = [
+        df[date_col].iloc[p].strftime("%d %b %H:%M" if "1H" in title else "%d %b %y")
+        if hasattr(df[date_col].iloc[p], "strftime") else str(df[date_col].iloc[p])[:10]
+        for p in ticks
+    ]
+    ax_v.set_xticks(ticks)
+    ax_v.set_xticklabels(labels, fontsize=7, color=fg)
 
 
-def generate_multi_tf_chart_b64(
-    symbol: str,
-    ce_wall: float | None = None,
-    pe_wall: float | None = None,
-    include_monthly: bool = False,
-    dark_mode: bool = True,
-) -> str:
-    """
-    Generates a stacked multi-timeframe chart (1H, 1D, 1W, optional 1M)
-    where EVERY timeframe has its own paired Candlestick + Volume subplot.
-    """
-    tf_configs = [
+def generate_chart_png_bytes(symbol: str, ce_wall=None, pe_wall=None, include_monthly=False, dark_mode=True) -> bytes:
+    tfs = [
         ("1H (Hourly + Hourly Vol)", "60m", "30d"),
         ("1D (Daily + Daily Vol)", "1d", "9mo"),
         ("1W (Weekly + Weekly Vol)", "1wk", "3y"),
     ]
     if include_monthly:
-        tf_configs.append(("1M (Monthly + Monthly Vol)", "1mo", "10y"))
+        tfs.append(("1M (Monthly + Monthly Vol)", "1mo", "10y"))
 
-    num_tfs = len(tf_configs)
-    height_ratios = []
-    for _ in range(num_tfs):
-        height_ratios.extend([3.2, 1.0])  # Price + Volume per timeframe
+    ratios = []
+    for _ in tfs:
+        ratios.extend([3.2, 1.0])
 
-    fig_h = 4.0 * num_tfs
     bg = "#0f172a" if dark_mode else "#ffffff"
     fig, axes = plt.subplots(
-        nrows=num_tfs * 2,
+        nrows=len(tfs) * 2,
         ncols=1,
-        figsize=(10.5, fig_h),
-        gridspec_kw={"height_ratios": height_ratios, "hspace": 0.22},
+        figsize=(10.5, 4.0 * len(tfs)),
+        gridspec_kw={"height_ratios": ratios, "hspace": 0.22},
         facecolor=bg,
     )
 
-    oi_note = ""
-    if ce_wall or pe_wall:
-        oi_note = f"  |  Smart Money OI: PE Floor {pe_wall:,.0f} — CE Cap {ce_wall:,.0f}"
-    fig.suptitle(
-        f"{symbol.upper()}{oi_note}",
-        color="#f8fafc" if dark_mode else "#0f172a",
-        fontsize=12,
-        fontweight="bold",
-        y=0.995,
-    )
+    oi_txt = f"  |  OI Floor: {pe_wall:,.0f} PE  •  OI Cap: {ce_wall:,.0f} CE" if (ce_wall or pe_wall) else ""
+    fig.suptitle(f"{symbol.upper()}{oi_txt}", color="#f8fafc" if dark_mode else "#0f172a", fontsize=12, fontweight="bold", y=0.995)
 
-    for idx, (label, interval, period) in enumerate(tf_configs):
-        df = fetch_ohlcv(symbol, interval=interval, period=period)
-        ax_p = axes[idx * 2]
-        ax_v = axes[idx * 2 + 1]
-        plot_timeframe_with_volume(ax_p, ax_v, df, label, ce_wall=ce_wall, pe_wall=pe_wall, dark_mode=dark_mode)
+    for idx, (label, interval, period) in enumerate(tfs):
+        df = fetch_ohlcv(symbol, interval, period)
+        plot_tf_panel(axes[idx * 2], axes[idx * 2 + 1], df, label, ce_wall=ce_wall, pe_wall=pe_wall, dark_mode=dark_mode)
 
     plt.subplots_adjust(left=0.04, right=0.91, top=0.955, bottom=0.03)
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=140, facecolor=bg)
     plt.close(fig)
-    return base64.b64encode(buf.getvalue()).decode("utf-8")
+    return buf.getvalue()
 
 
 # ==============================================================================
-# 4. FLET UI APPLICATION
+# 5. FLET UI (TAB 1: FULL NSE SCREENER + TAB 2: ON-DEMAND SMART MONEY OI)
 # ==============================================================================
 def main(page: ft.Page):
     page.title = "NSE Trending Screener + Smart Money OI"
@@ -455,201 +448,268 @@ def main(page: ft.Page):
         "oi_date": datetime.date.today().strftime("%d%m%Y"),
         "dark_chart": True,
         "include_monthly": False,
+        "scan_matches": [],       # list of (symbol, note)
+        "current_idx": 0,
+        "shortlisted": {},        # symbol -> png_bytes
+        "current_png": None,
+        "current_symbol": None,
     }
 
-    # --- Shared Chart Viewer Dialog / Container ---
-    chart_status = ft.Text("Select a symbol to load 1H / 1D / 1W charts with Volume.", size=12, color=ft.Colors.BLUE_GREY_300)
+    # --- Shared Chart Gallery & Shortlist Bar ---
+    chart_status = ft.Text("Run a scan in Tab 1 or fetch Smart Money OI in Tab 2 to view charts.", size=12, color=ft.Colors.BLUE_GREY_300)
     chart_img = ft.Image(src_base64="", visible=False, fit=ft.ImageFit.CONTAIN, expand=True)
     chart_loader = ft.ProgressRing(visible=False, width=22, height=22)
+    shortlist_badge = ft.Text("Shortlisted: 0", size=12, weight=ft.FontWeight.BOLD, color=ft.Colors.GREEN_300)
 
-    def load_chart_for_symbol(symbol: str, ce_wall=None, pe_wall=None):
+    def show_chart(symbol: str, ce_wall=None, pe_wall=None, note: str = ""):
         chart_loader.visible = True
         chart_img.visible = False
-        chart_status.value = f"Fetching 1H / 1D / 1W candles & volume for {symbol}..."
+        chart_status.value = f"Loading 1H / 1D / 1W + Volume for {symbol}..."
         page.update()
 
         def worker():
             try:
-                b64 = generate_multi_tf_chart_b64(
-                    symbol=symbol,
-                    ce_wall=ce_wall,
-                    pe_wall=pe_wall,
-                    include_monthly=state["include_monthly"],
-                    dark_mode=state["dark_chart"],
+                png = generate_chart_png_bytes(
+                    symbol, ce_wall=ce_wall, pe_wall=pe_wall,
+                    include_monthly=state["include_monthly"], dark_mode=state["dark_chart"],
                 )
-                chart_img.src_base64 = b64
+                state["current_png"] = png
+                state["current_symbol"] = symbol
+                chart_img.src_base64 = base64.b64encode(png).decode("utf-8")
                 chart_img.visible = True
-                tf_txt = "1H, 1D, 1W, 1M" if state["include_monthly"] else "1H, 1D, 1W"
-                chart_status.value = f"Loaded {symbol} ({tf_txt} with per-candle Volume)"
+                chart_status.value = f"{symbol} {f'({note})' if note else ''} — Loaded with per-candle Volume"
             except Exception as ex:
-                chart_status.value = f"Chart error for {symbol}: {ex}"
+                chart_status.value = f"Chart error ({symbol}): {ex}"
             finally:
                 chart_loader.visible = False
                 page.update()
 
         threading.Thread(target=worker, daemon=True).start()
 
-    # ==========================================================================
-    # TAB 1: NSE TRENDING SCREENER (Quick Symbol + Breakout/Volume View)
-    # ==========================================================================
-    screener_symbol_input = ft.TextField(
-        label="NSE Symbol (e.g. RELIANCE, HDFCBANK, NIFTY, BANKNIFTY)",
-        value="RELIANCE",
-        expand=True,
-    )
-    monthly_switch = ft.Switch(
-        label="Include 1M (Monthly)",
-        value=False,
-        on_change=lambda e: state.update({"include_monthly": e.control.value}),
-    )
-    dark_switch = ft.Switch(
-        label="Dark Charts",
-        value=True,
-        on_change=lambda e: state.update({"dark_chart": e.control.value}),
-    )
-
-    def on_plot_screener(e):
-        sym = screener_symbol_input.value.strip().upper()
-        if not sym:
+    def load_gallery_index(idx: int):
+        matches = state["scan_matches"]
+        if not matches:
             return
-        # If OI data was already loaded in Tab 2, optionally overlay its walls!
+        idx = max(0, min(idx, len(matches) - 1))
+        state["current_idx"] = idx
+        sym, note = matches[idx]
+        # Overlay OI walls automatically if Tab 2 data is already loaded
         ce_w, pe_w = None, None
-        sdf = state["oi_summary_df"]
-        if not sdf.empty:
-            match = sdf[sdf["SYMBOL"] == sym]
-            if not match.empty:
-                ce_w = match.iloc[0]["MAX_CE_STRIKE"]
-                pe_w = match.iloc[0]["MAX_PE_STRIKE"]
-        load_chart_for_symbol(sym, ce_wall=ce_w, pe_wall=pe_w)
+        if not state["oi_summary_df"].empty:
+            m = state["oi_summary_df"][state["oi_summary_df"]["SYMBOL"] == sym]
+            if not m.empty:
+                ce_w, pe_w = m.iloc[0]["MAX_CE_STRIKE"], m.iloc[0]["MAX_PE_STRIKE"]
+        show_chart(sym, ce_wall=ce_w, pe_wall=pe_w, note=f"{idx + 1}/{len(matches)} • {note}")
+
+    def on_shortlist(e):
+        if state["current_symbol"] and state["current_png"]:
+            state["shortlisted"][state["current_symbol"]] = state["current_png"]
+            shortlist_badge.value = f"Shortlisted: {len(state['shortlisted'])}"
+            if state["scan_matches"] and state["current_idx"] + 1 < len(state["scan_matches"]):
+                load_gallery_index(state["current_idx"] + 1)
+            else:
+                page.update()
+
+    def on_discard(e):
+        if state["scan_matches"] and state["current_idx"] + 1 < len(state["scan_matches"]):
+            load_gallery_index(state["current_idx"] + 1)
+
+    def on_export_pdf(e):
+        if not state["shortlisted"]:
+            chart_status.value = "Shortlist at least 1 chart first before exporting PDF."
+            page.update()
+            return
+        out_pdf = f"NSE_Shortlisted_{datetime.date.today().strftime('%d%m%Y')}.pdf"
+        try:
+            imgs = [PILImage.open(io.BytesIO(b)).convert("RGB") for b in state["shortlisted"].values()]
+            imgs[0].save(out_pdf, save_all=True, append_images=imgs[1:])
+            chart_status.value = f"Exported {len(imgs)} charts to {os.path.abspath(out_pdf)}"
+        except Exception as ex:
+            chart_status.value = f"PDF export error: {ex}"
+        page.update()
+
+    # ==========================================================================
+    # TAB 1: FULL NSE TRENDING SCREENER (ALL EARLIER UNIVERSES & OPTIONS INTACT)
+    # ==========================================================================
+    universe_dd = ft.Dropdown(
+        label="NSE Universe",
+        value="NIFTY 50",
+        width=260,
+        options=[
+            ft.dropdown.Option("NIFTY 50"),
+            ft.dropdown.Option("NIFTY 100"),
+            ft.dropdown.Option("NIFTY MIDCAP 150"),
+            ft.dropdown.Option("NIFTY SMALLCAP 250"),
+            ft.dropdown.Option("NIFTY 500"),
+            ft.dropdown.Option("NIFTY 750 / TOTAL MARKET"),
+            ft.dropdown.Option("ALL NSE STOCKS"),
+            ft.dropdown.Option("CUSTOM TICKERS"),
+        ],
+    )
+    preset_dd = ft.Dropdown(
+        label="Strategy Preset",
+        value="Bullish Trend (Price > EMA22 > EMA50 > EMA200)",
+        width=310,
+        options=[
+            ft.dropdown.Option("ALL (No Filter)"),
+            ft.dropdown.Option("Bullish Trend (Price > EMA22 > EMA50 > EMA200)"),
+            ft.dropdown.Option("Volume Breakout (20D High + Vol > 1.5x)"),
+            ft.dropdown.Option("Pullback to EMA22 (Uptrend)"),
+            ft.dropdown.Option("Bearish Breakdown (Price < EMA22 < EMA50)"),
+        ],
+    )
+    custom_tickers_tf = ft.TextField(label="Custom Tickers (comma-separated)", hint_text="RELIANCE, TCS, SBIN", width=260)
+    start_num_tf = ft.TextField(label="Start #", value="1", width=90)
+    batch_size_tf = ft.TextField(label="Batch Size", value="25", width=100)
+    rsi_min_tf = ft.TextField(label="RSI Min", value="0", width=90)
+    rsi_max_tf = ft.TextField(label="RSI Max", value="100", width=90)
+    monthly_sw = ft.Switch(label="Include 1M", value=False, on_change=lambda e: state.update({"include_monthly": e.control.value}))
+    dark_sw = ft.Switch(label="Dark Chart", value=True, on_change=lambda e: state.update({"dark_chart": e.control.value}))
+    scan_status = ft.Text("Ready to scan Nifty 50 / 100 / Midcap / Smallcap / 500 / 750 / All NSE.", size=12, color=ft.Colors.BLUE_GREY_300)
+    scan_loader = ft.ProgressRing(visible=False, width=20, height=20)
+
+    def on_run_scan(e):
+        scan_loader.visible = True
+        scan_status.value = f"Fetching {universe_dd.value} constituents..."
+        page.update()
+
+        def worker():
+            try:
+                all_syms = fetch_universe_symbols(universe_dd.value, custom_tickers_tf.value)
+                start_i = max(0, int(start_num_tf.value or 1) - 1)
+                b_size = max(1, int(batch_size_tf.value or 25))
+                r_min = float(rsi_min_tf.value or 0)
+                r_max = float(rsi_max_tf.value or 100)
+                batch = all_syms[start_i : start_i + b_size]
+
+                matches = []
+                for idx, sym in enumerate(batch, 1):
+                    scan_status.value = f"Scanning {idx}/{len(batch)}: {sym} (Universe total: {len(all_syms)})..."
+                    page.update()
+                    df_1d = fetch_ohlcv(sym, "1d", "1y")
+                    ok, note = evaluate_stock_preset(df_1d, preset_dd.value, r_min, r_max)
+                    if ok:
+                        matches.append((sym, note))
+
+                state["scan_matches"] = matches
+                state["current_idx"] = 0
+                scan_status.value = f"Done! {len(matches)}/{len(batch)} matched in {universe_dd.value} (#{start_i + 1}–{start_i + len(batch)})."
+                if matches:
+                    load_gallery_index(0)
+            except Exception as ex:
+                scan_status.value = f"Scan error: {ex}"
+            finally:
+                scan_loader.visible = False
+                page.update()
+
+        threading.Thread(target=worker, daemon=True).start()
 
     tab1_content = ft.Column(
         [
-            ft.Text("NSE Multi-Timeframe Chart & Volume Viewer", size=16, weight=ft.FontWeight.BOLD),
-            ft.Row([screener_symbol_input, ft.ElevatedButton("Plot Chart", icon=ft.Icons.SHOW_CHART, on_click=on_plot_screener)]),
-            ft.Row([monthly_switch, dark_switch], wrap=True),
-            ft.Text(
-                "Tip: Every timeframe (1H, 1D, 1W) renders its own dedicated candle volume panel below price. "
-                "If you load Smart Money OI in Tab 2, OI walls will auto-overlay here too.",
-                size=11,
-                color=ft.Colors.BLUE_GREY_300,
+            ft.Row([universe_dd, preset_dd], wrap=True),
+            ft.Row([custom_tickers_tf, start_num_tf, batch_size_tf, rsi_min_tf, rsi_max_tf], wrap=True),
+            ft.Row(
+                [
+                    ft.ElevatedButton("Run Batch Scan", icon=ft.Icons.PLAY_ARROW, on_click=on_run_scan),
+                    monthly_sw,
+                    dark_sw,
+                    scan_loader,
+                ],
+                wrap=True,
             ),
+            scan_status,
         ],
         spacing=10,
     )
 
     # ==========================================================================
-    # TAB 2: ON-DEMAND SMART MONEY OI TRACKER (Pre-Market F&O Workflow)
+    # TAB 2: ON-DEMAND SMART MONEY OI TRACKER (F&O PRE-MARKET WORKFLOW)
     # ==========================================================================
-    oi_scope_dropdown = ft.Dropdown(
-        label="F&O Universe",
+    oi_scope_dd = ft.Dropdown(
+        label="F&O Universe (On-Demand)",
         value="ALL_MAJOR",
+        width=310,
         options=[
             ft.dropdown.Option("INDICES", "Indices Only (Nifty, BankNifty, FinNifty...)"),
             ft.dropdown.Option("ALL_MAJOR", "Nifty + BankNifty + Major F&O Stocks (47)"),
-            ft.dropdown.Option("CUSTOM", "Custom Symbol Only"),
+            ft.dropdown.Option("CUSTOM", "Custom F&O Symbol"),
         ],
-        width=310,
     )
-    oi_custom_sym = ft.TextField(label="Custom F&O Symbol (optional)", width=180, hint_text="e.g. SBIN")
-    oi_status = ft.Text(
-        "On-demand mode: Tap 'Auto-Fetch NSE Report' or upload foDDMMYYYY.zip / opDDMMYYYY.csv.",
-        size=12,
-        color=ft.Colors.AMBER_300,
-    )
+    oi_custom_tf = ft.TextField(label="Custom F&O Symbol", hint_text="e.g. RELIANCE", width=180)
+    oi_status = ft.Text("On-demand: Fetch NSE F&O report only when you need Smart Money OI levels.", size=12, color=ft.Colors.AMBER_300)
     oi_loader = ft.ProgressRing(visible=False, width=20, height=20)
-    oi_results_list = ft.Column(spacing=8)
+    oi_cards = ft.Column(spacing=8)
 
-    def get_selected_symbols():
-        scope = oi_scope_dropdown.value
-        if scope == "INDICES":
+    def selected_oi_symbols():
+        if oi_scope_dd.value == "INDICES":
             return INDICES_LIST
-        if scope == "CUSTOM" and oi_custom_sym.value.strip():
-            return [oi_custom_sym.value.strip().upper()]
-        return ALL_ARTICLE_SYMBOLS
+        if oi_scope_dd.value == "CUSTOM" and oi_custom_tf.value.strip():
+            return [oi_custom_tf.value.strip().upper()]
+        return ALL_ARTICLE_FNO_SYMBOLS
 
-    def render_oi_cards(summary_df: pd.DataFrame):
-        oi_results_list.controls.clear()
-        if summary_df.empty:
-            oi_results_list.controls.append(ft.Text("No matching F&O symbols found.", color=ft.Colors.RED_300))
-            page.update()
-            return
-
-        for _, row in summary_df.iterrows():
-            sym = row["SYMBOL"]
-            ce_s = row["MAX_CE_STRIKE"]
-            ce_oi = row["MAX_CE_OI"]
-            pe_s = row["MAX_PE_STRIKE"]
-            pe_oi = row["MAX_PE_OI"]
-            exp = row["EXPIRY"]
-            bias = row["BIAS"]
-            pcr = row["PCR_WALL"]
-
-            card = ft.Container(
-                bgcolor="#1e293b",
-                border_radius=10,
-                padding=10,
-                content=ft.Column(
-                    [
-                        ft.Row(
-                            [
-                                ft.Text(f"{sym} ({row['TYPE']})", size=14, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
-                                ft.Text(f"Exp: {exp}", size=11, color=ft.Colors.BLUE_GREY_300),
-                                ft.Container(
-                                    content=ft.Text(f"{bias} | PCR {pcr}", size=10, weight=ft.FontWeight.BOLD),
-                                    bgcolor="#0f766e" if pcr >= 1 else "#9f1239",
-                                    padding=ft.padding.symmetric(horizontal=8, vertical=3),
-                                    border_radius=6,
-                                ),
-                            ],
-                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                            wrap=True,
-                        ),
-                        ft.Row(
-                            [
-                                ft.Text(
-                                    f"Call Wall (Resistance): {ce_s:,.0f} CE ({ce_oi:,} lots)" if ce_s else "Call Wall: N/A",
-                                    size=12,
-                                    color=ft.Colors.RED_300,
-                                ),
-                                ft.Text(
-                                    f"Put Wall (Support): {pe_s:,.0f} PE ({pe_oi:,} lots)" if pe_s else "Put Wall: N/A",
-                                    size=12,
-                                    color=ft.Colors.GREEN_300,
-                                ),
-                            ],
-                            wrap=True,
-                            spacing=16,
-                        ),
-                        ft.ElevatedButton(
-                            f"Plot {sym} on 1H/1D/1W Chart + OI Walls",
-                            icon=ft.Icons.CANDLESTICK_CHART,
-                            on_click=lambda e, s=sym, c=ce_s, p=pe_s: load_chart_for_symbol(s, ce_wall=c, pe_wall=p),
-                        ),
-                    ],
-                    spacing=6,
-                ),
+    def render_oi_cards(sdf: pd.DataFrame):
+        oi_cards.controls.clear()
+        for _, r in sdf.iterrows():
+            sym, ce_s, ce_oi, pe_s, pe_oi, exp, pcr, bias = (
+                r["SYMBOL"], r["MAX_CE_STRIKE"], r["MAX_CE_OI"], r["MAX_PE_STRIKE"],
+                r["MAX_PE_OI"], r["EXPIRY"], r["PCR_WALL"], r["BIAS"],
             )
-            oi_results_list.controls.append(card)
+            oi_cards.controls.append(
+                ft.Container(
+                    bgcolor="#1e293b",
+                    border_radius=10,
+                    padding=10,
+                    content=ft.Column(
+                        [
+                            ft.Row(
+                                [
+                                    ft.Text(f"{sym} ({r['TYPE']})", size=14, weight=ft.FontWeight.BOLD),
+                                    ft.Text(f"Exp: {exp}", size=11, color=ft.Colors.BLUE_GREY_300),
+                                    ft.Container(
+                                        content=ft.Text(f"{bias} | PCR {pcr}", size=10, weight=ft.FontWeight.BOLD),
+                                        bgcolor="#0f766e" if pcr >= 1 else "#9f1239",
+                                        padding=ft.padding.symmetric(horizontal=8, vertical=3),
+                                        border_radius=6,
+                                    ),
+                                ],
+                                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                                wrap=True,
+                            ),
+                            ft.Row(
+                                [
+                                    ft.Text(f"Call Wall (Cap): {ce_s:,.0f} CE ({ce_oi:,} lots)" if ce_s else "Call Wall: N/A", size=12, color=ft.Colors.RED_300),
+                                    ft.Text(f"Put Wall (Floor): {pe_s:,.0f} PE ({pe_oi:,} lots)" if pe_s else "Put Wall: N/A", size=12, color=ft.Colors.GREEN_300),
+                                ],
+                                wrap=True,
+                                spacing=16,
+                            ),
+                            ft.ElevatedButton(
+                                f"Plot {sym} (1H/1D/1W + Vol + OI Walls)",
+                                icon=ft.Icons.CANDLESTICK_CHART,
+                                on_click=lambda e, s=sym, c=ce_s, p=pe_s: show_chart(s, ce_wall=c, pe_wall=p, note=f"OI Exp {exp}"),
+                            ),
+                        ],
+                        spacing=6,
+                    ),
+                )
+            )
         page.update()
 
-    def process_csv_bytes(csv_bytes: bytes, ddmmyyyy: str, source_name: str):
-        symbols = get_selected_symbols()
-        summary_df, full_df = parse_op_csv_to_oi_summary(csv_bytes, symbols)
-        state["oi_summary_df"] = summary_df
-        state["oi_full_df"] = full_df
-        state["oi_date"] = ddmmyyyy
-        oi_status.value = f"Loaded {len(summary_df)} symbols from {source_name} (Report Date: {ddmmyyyy}). Tap any card to plot."
-        render_oi_cards(summary_df)
+    def process_oi_bytes(csv_bytes: bytes, ddmmyyyy: str, fname: str):
+        sdf, full_df = parse_op_csv_to_oi_summary(csv_bytes, selected_oi_symbols())
+        state["oi_summary_df"], state["oi_full_df"], state["oi_date"] = sdf, full_df, ddmmyyyy
+        oi_status.value = f"Loaded {len(sdf)} F&O symbols from {fname} ({ddmmyyyy})."
+        render_oi_cards(sdf)
 
-    def on_auto_fetch_nse(e):
+    def on_auto_fetch_oi(e):
         oi_loader.visible = True
-        oi_status.value = "Downloading latest NSE F&O Market Activity Report (foDDMMYYYY.zip)..."
+        oi_status.value = "Fetching latest NSE foDDMMYYYY.zip..."
         page.update()
 
         def worker():
             try:
-                csv_bytes, ddmmyyyy, fname = fetch_latest_nse_op_bytes()
-                process_csv_bytes(csv_bytes, ddmmyyyy, fname)
+                csv_b, dt_s, fn = fetch_latest_nse_op_bytes()
+                process_oi_bytes(csv_b, dt_s, fn)
             except Exception as ex:
                 oi_status.value = str(ex)
             finally:
@@ -658,32 +718,23 @@ def main(page: ft.Page):
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def on_file_picked(e: ft.FilePickerResultEvent):
+    def on_pick_oi_file(e: ft.FilePickerResultEvent):
         if not e.files:
             return
-        file_path = e.files[0].path
-        fname = e.files[0].name
+        fp, fn = e.files[0].path, e.files[0].name
         oi_loader.visible = True
-        oi_status.value = f"Parsing {fname}..."
+        oi_status.value = f"Parsing {fn}..."
         page.update()
 
         def worker():
             try:
-                with open(file_path, "rb") as f:
+                with open(fp, "rb") as f:
                     raw = f.read()
-                if fname.lower().endswith(".zip"):
-                    csv_bytes, inner_name = extract_op_csv_from_zip(raw)
-                    if not csv_bytes:
-                        raise ValueError("No opddmmyyyy.csv found inside the uploaded ZIP.")
-                    fname_used = inner_name
-                else:
-                    csv_bytes = raw
-                    fname_used = fname
-                date_match = re.search(r"(\d{8})", fname_used)
-                ddmmyyyy = date_match.group(1) if date_match else datetime.date.today().strftime("%d%m%Y")
-                process_csv_bytes(csv_bytes, ddmmyyyy, fname_used)
+                csv_b, used = extract_op_csv_from_zip(raw) if fn.lower().endswith(".zip") else (raw, fn)
+                dm = re.search(r"(\d{8})", used or fn)
+                process_oi_bytes(csv_b, dm.group(1) if dm else datetime.date.today().strftime("%d%m%Y"), used or fn)
             except Exception as ex:
-                oi_status.value = f"Upload parse error: {ex}"
+                oi_status.value = f"Upload error: {ex}"
             finally:
                 oi_loader.visible = False
                 page.update()
@@ -691,39 +742,27 @@ def main(page: ft.Page):
         threading.Thread(target=worker, daemon=True).start()
 
     def on_export_excel(e):
-        sdf = state["oi_summary_df"]
-        if sdf.empty:
-            oi_status.value = "Fetch or upload OI data first before exporting Excel."
+        if state["oi_summary_df"].empty:
+            oi_status.value = "Fetch or upload OI data first."
             page.update()
             return
-        out_name = f"Options_{state['oi_date']}.xlsx"
-        try:
-            with pd.ExcelWriter(out_name, engine="openpyxl") as writer:
-                sdf.to_excel(writer, sheet_name="Smart_Money_Summary", index=False)
-                if not state["oi_full_df"].empty:
-                    state["oi_full_df"].drop(columns=["INST_ORDER", "OPT_ORDER"], errors="ignore").to_excel(
-                        writer, sheet_name="Sorted_OPTIDX_OPTSTK", index=False
-                    )
-            oi_status.value = f"Saved Excel file: {os.path.abspath(out_name)}"
-        except Exception as ex:
-            oi_status.value = f"Excel export error: {ex}"
+        out = f"Options_{state['oi_date']}.xlsx"
+        with pd.ExcelWriter(out, engine="openpyxl") as w:
+            state["oi_summary_df"].to_excel(w, sheet_name="Smart_Money_Summary", index=False)
+            state["oi_full_df"].drop(columns=["INST_ORDER", "OPT_ORDER"], errors="ignore").to_excel(w, sheet_name="Sorted_OPTIDX_OPTSTK", index=False)
+        oi_status.value = f"Saved {os.path.abspath(out)}"
         page.update()
 
-    file_picker = ft.FilePicker(on_result=on_file_picked)
-    page.overlay.append(file_picker)
+    picker = ft.FilePicker(on_result=on_pick_oi_file)
+    page.overlay.append(picker)
 
     tab2_content = ft.Column(
         [
-            ft.Text("Daily Pre-Market Smart Money OI Tracker (OPTIDX & OPTSTK)", size=16, weight=ft.FontWeight.BOLD),
-            ft.Row([oi_scope_dropdown, oi_custom_sym], wrap=True),
+            ft.Row([oi_scope_dd, oi_custom_tf], wrap=True),
             ft.Row(
                 [
-                    ft.ElevatedButton("Auto-Fetch NSE Report", icon=ft.Icons.CLOUD_DOWNLOAD, on_click=on_auto_fetch_nse),
-                    ft.OutlinedButton(
-                        "Upload ZIP / CSV",
-                        icon=ft.Icons.UPLOAD_FILE,
-                        on_click=lambda _: file_picker.pick_files(allowed_extensions=["zip", "csv"]),
-                    ),
+                    ft.ElevatedButton("Auto-Fetch NSE Report", icon=ft.Icons.CLOUD_DOWNLOAD, on_click=on_auto_fetch_oi),
+                    ft.OutlinedButton("Upload ZIP / CSV", icon=ft.Icons.UPLOAD_FILE, on_click=lambda _: picker.pick_files(allowed_extensions=["zip", "csv"])),
                     ft.OutlinedButton("Export Excel", icon=ft.Icons.TABLE_VIEW, on_click=on_export_excel),
                     oi_loader,
                 ],
@@ -731,16 +770,15 @@ def main(page: ft.Page):
             ),
             oi_status,
             ft.Divider(),
-            oi_results_list,
+            oi_cards,
         ],
         spacing=10,
     )
 
     tabs = ft.Tabs(
-        selected_index=1,
-        animation_duration=200,
+        selected_index=0,
         tabs=[
-            ft.Tab(text="Trending Screener", icon=ft.Icons.TRENDING_UP, content=ft.Container(content=tab1_content, padding=10)),
+            ft.Tab(text="NSE Trending Screener", icon=ft.Icons.TRENDING_UP, content=ft.Container(content=tab1_content, padding=10)),
             ft.Tab(text="Smart Money OI (F&O)", icon=ft.Icons.RADAR, content=ft.Container(content=tab2_content, padding=10)),
         ],
     )
@@ -751,7 +789,17 @@ def main(page: ft.Page):
         padding=10,
         content=ft.Column(
             [
-                ft.Row([ft.Text("Multi-Timeframe Chart (Price + Volume + OI Walls)", weight=ft.FontWeight.BOLD), chart_loader]),
+                ft.Row(
+                    [
+                        ft.ElevatedButton("Prev", icon=ft.Icons.ARROW_BACK, on_click=lambda _: load_gallery_index(state["current_idx"] - 1)),
+                        ft.ElevatedButton("Shortlist", icon=ft.Icons.CHECK, bgcolor="#15803d", color="#fff", on_click=on_shortlist),
+                        ft.OutlinedButton("Discard / Next", icon=ft.Icons.CLOSE, on_click=on_discard),
+                        ft.OutlinedButton("Export PDF", icon=ft.Icons.PICTURE_AS_PDF, on_click=on_export_pdf),
+                        shortlist_badge,
+                        chart_loader,
+                    ],
+                    wrap=True,
+                ),
                 chart_status,
                 chart_img,
             ],
