@@ -5,6 +5,7 @@ import os
 import re
 import threading
 import zipfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import flet as ft
 import matplotlib
@@ -18,7 +19,7 @@ from PIL import Image as PILImage
 matplotlib.use("Agg")
 
 # ==============================================================================
-# 1. NSE INDEX & EQUITY UNIVERSES
+# 1. NSE INDEX & EQUITY UNIVERSES + FAST SESSION / CACHE
 # ==============================================================================
 NSE_HEADERS = {
     "User-Agent": (
@@ -49,6 +50,9 @@ UNIVERSE_URLS = {
 }
 
 UNIVERSE_CACHE: dict[str, list[str]] = {}
+OHLCV_CACHE: dict[tuple[str, str, str], pd.DataFrame] = {}
+_CACHE_LOCK = threading.Lock()
+_THREAD_LOCAL = threading.local()
 
 INDICES_LIST = ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50"]
 
@@ -82,6 +86,14 @@ LOOKBACK_BARS = {
 }
 
 
+def get_yf_session() -> requests.Session:
+    if not hasattr(_THREAD_LOCAL, "session"):
+        s = requests.Session()
+        s.headers.update(YF_HEADERS)
+        _THREAD_LOCAL.session = s
+    return _THREAD_LOCAL.session
+
+
 def to_yf_ticker(symbol: str) -> str:
     sym = symbol.strip().upper()
     if sym in INDEX_YF_MAP:
@@ -92,7 +104,6 @@ def to_yf_ticker(symbol: str) -> str:
 
 
 def get_default_export_dir() -> str:
-    """Returns a user-visible Downloads/NSE_Trending_OI folder on Android or Windows."""
     candidates = [
         "/storage/emulated/0/Download/NSE_Trending_OI",
         os.path.join(os.path.expanduser("~"), "Downloads", "NSE_Trending_OI"),
@@ -240,7 +251,7 @@ def evaluate_flexible_rules(symbol: str, cfg: dict) -> tuple[bool, str]:
     rsi_tags = []
     tf_map = [
         ("1H", "60m", "30d", cfg["rsi_1h"]),
-        ("1D", "1d", "1y", cfg["rsi_1d"]),
+        ("1D", "1d", "2y", cfg["rsi_1d"]),
         ("1W", "1wk", "3y", cfg["rsi_1w"]),
         ("1M", "1mo", "10y", cfg["rsi_1m"]),
     ]
@@ -430,7 +441,6 @@ def build_oi_summary_from_clean(clean_df: pd.DataFrame, target_symbols: list[str
     if clean_df.empty:
         return pd.DataFrame()
 
-    # If single-symbol Option Chain CSV was uploaded, always include that symbol
     unique_syms = clean_df["SYMBOL"].unique().tolist()
     if len(unique_syms) == 1 and unique_syms[0] not in [s.upper() for s in target_symbols]:
         target_symbols = unique_syms + target_symbols
@@ -478,14 +488,21 @@ def build_oi_summary_from_clean(clean_df: pd.DataFrame, target_symbols: list[str
 
 
 # ==============================================================================
-# 4. CHART ENGINES (MULTI-TF CANDLESTICK + VOLUME & OI / CHG-IN-OI BAR CHART)
+# 4. FAST CACHED OHLCV + CHART ENGINES
 # ==============================================================================
-def fetch_ohlcv(symbol: str, interval: str, period: str) -> pd.DataFrame:
+def fetch_ohlcv(symbol: str, interval: str, period: str, use_cache: bool = True) -> pd.DataFrame:
     ticker = to_yf_ticker(symbol)
+    cache_key = (ticker, interval, period)
+    if use_cache:
+        with _CACHE_LOCK:
+            cached = OHLCV_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
     params = {"range": period, "interval": interval}
     try:
-        resp = requests.get(url, headers=YF_HEADERS, params=params, timeout=15)
+        resp = get_yf_session().get(url, params=params, timeout=12)
         resp.raise_for_status()
         result = resp.json()["chart"]["result"][0]
         timestamps = result.get("timestamp", [])
@@ -504,7 +521,13 @@ def fetch_ohlcv(symbol: str, interval: str, period: str) -> pd.DataFrame:
         )
         df = df.dropna(subset=["Open", "High", "Low", "Close"]).copy()
         df["Volume"] = pd.to_numeric(df["Volume"], errors="coerce").fillna(0)
-        return df.set_index("Date")
+        df = df.set_index("Date")
+        if use_cache:
+            with _CACHE_LOCK:
+                if len(OHLCV_CACHE) > 400:
+                    OHLCV_CACHE.clear()
+                OHLCV_CACHE[cache_key] = df
+        return df
     except Exception:
         return pd.DataFrame()
 
@@ -575,7 +598,6 @@ def plot_tf_panel(
     ax_p.set_xlim(-1, n + 1)
     ax_p.set_xticklabels([])
 
-    # Dedicated Volume Panel for this timeframe
     v_cols = [up_c if c[i] >= o[i] else dn_c for i in range(n)]
     if np.nanmax(v) > 0:
         ax_v.bar(x, v, width=0.65, color=v_cols, alpha=0.82, zorder=2)
@@ -612,11 +634,15 @@ def generate_chart_png_bytes(
 ) -> bytes:
     tfs = [
         ("1H (Hourly + Hourly Vol)", "60m", "30d"),
-        ("1D (Daily + Daily Vol)", "1d", "1y"),
+        ("1D (Daily + Daily Vol)", "1d", "2y"),
         ("1W (Weekly + Weekly Vol)", "1wk", "3y"),
     ]
     if include_monthly:
         tfs.append(("1M (Monthly + Monthly Vol)", "1mo", "10y"))
+
+    # Fetch all chart timeframes in parallel
+    with ThreadPoolExecutor(max_workers=len(tfs)) as ex:
+        dfs = list(ex.map(lambda item: fetch_ohlcv(symbol, item[1], item[2]), tfs))
 
     ratios = []
     for _ in tfs:
@@ -634,8 +660,7 @@ def generate_chart_png_bytes(
     oi_txt = f"  |  OI Floor: {pe_wall:,.0f} PE  •  OI Cap: {ce_wall:,.0f} CE" if (ce_wall or pe_wall) else ""
     fig.suptitle(f"{symbol.upper()}{oi_txt}", color="#f8fafc" if dark_mode else "#0f172a", fontsize=12, fontweight="bold", y=0.995)
 
-    for idx, (label, interval, period) in enumerate(tfs):
-        df = fetch_ohlcv(symbol, interval, period)
+    for idx, ((label, _, _), df) in enumerate(zip(tfs, dfs)):
         plot_tf_panel(
             axes[idx * 2], axes[idx * 2 + 1], df, label,
             ce_wall=ce_wall, pe_wall=pe_wall, ema_periods=ema_periods,
@@ -657,7 +682,6 @@ def generate_oi_bar_chart_png(
     strikes_below: int = 5,
     dark_mode: bool = True,
 ) -> bytes:
-    """Plots Total Call/Put OI and Change in Call/Put OI around current spot price."""
     sub = full_df[full_df["SYMBOL"] == symbol.upper()].copy()
     if sub.empty:
         raise ValueError(f"No OI data found for {symbol}.")
@@ -732,7 +756,7 @@ def generate_oi_bar_chart_png(
 
 
 # ==============================================================================
-# 5. FLET MOBILE-SAFE UI
+# 5. FLET MOBILE-SAFE UI (LIVE STREAMING SCAN + INSTANT SHORTLISTING)
 # ==============================================================================
 def main(page: ft.Page):
     page.title = "NSE Trending OI"
@@ -752,11 +776,17 @@ def main(page: ft.Page):
         "scan_matches": [],
         "current_idx": 0,
         "shortlisted": {},
+        "ignored": set(),
         "current_png": None,
         "current_symbol": None,
+        "stop_scan": False,
+        "is_scanning": False,
     }
 
-    # --- Shared Chart Viewer & Export Controls ---
+    # --- Live Matched Stocks Bar + Shared Chart Viewer ---
+    matched_header = ft.Text("Live Matched Stocks (Tap any stock to review immediately):", size=12, weight=ft.FontWeight.BOLD, color=ft.Colors.CYAN_300, visible=False)
+    matched_chips_row = ft.Row(wrap=True, spacing=6, run_spacing=6)
+
     chart_status = ft.Text(f"Export Folder: {state['export_dir']}", size=11, color=ft.Colors.BLUE_GREY_300)
     chart_img = ft.Image(src_base64="", visible=False, fit=ft.ImageFit.CONTAIN)
     chart_loader = ft.ProgressRing(visible=False, width=22, height=22)
@@ -771,6 +801,35 @@ def main(page: ft.Page):
             )
         except Exception:
             return (22, 50, 200)
+
+    def rebuild_matched_chips():
+        matched_chips_row.controls.clear()
+        matches = state["scan_matches"]
+        matched_header.visible = len(matches) > 0
+        for idx, (sym, _) in enumerate(matches):
+            if sym in state["shortlisted"]:
+                bg = "#15803d"
+                label = f"✓ {sym}"
+            elif sym in state["ignored"]:
+                bg = "#475569"
+                label = f"✕ {sym}"
+            elif idx == state["current_idx"]:
+                bg = "#2563eb"
+                label = f"▶ {sym}"
+            else:
+                bg = "#1e293b"
+                label = sym
+
+            matched_chips_row.controls.append(
+                ft.ElevatedButton(
+                    label,
+                    bgcolor=bg,
+                    color="#ffffff",
+                    height=32,
+                    style=ft.ButtonStyle(padding=ft.padding.symmetric(horizontal=10, vertical=0)),
+                    on_click=lambda e, i=idx: load_gallery_index(i),
+                )
+            )
 
     def show_chart(symbol: str, ce_wall=None, pe_wall=None, note: str = ""):
         chart_loader.visible = True
@@ -794,7 +853,7 @@ def main(page: ft.Page):
                 state["current_symbol"] = symbol
                 chart_img.src_base64 = base64.b64encode(png).decode("utf-8")
                 chart_img.visible = True
-                chart_status.value = f"{symbol} {f'({note})' if note else ''} — Loaded with per-candle Volume"
+                chart_status.value = f"{symbol} {f'({note})' if note else ''} — Loaded"
             except Exception as ex:
                 chart_status.value = f"Chart error ({symbol}): {ex}"
             finally:
@@ -825,7 +884,7 @@ def main(page: ft.Page):
                 state["current_symbol"] = f"{symbol}_OI"
                 chart_img.src_base64 = base64.b64encode(png).decode("utf-8")
                 chart_img.visible = True
-                chart_status.value = f"{symbol} OI & Change-in-OI ({oi_expiry_dd.value}) loaded. Tap Shortlist to include in PDF/PNG export."
+                chart_status.value = f"{symbol} OI & Change-in-OI ({oi_expiry_dd.value}) loaded."
             except Exception as ex:
                 chart_status.value = f"OI Chart error ({symbol}): {ex}"
             finally:
@@ -846,20 +905,32 @@ def main(page: ft.Page):
             m = state["oi_summary_df"][state["oi_summary_df"]["SYMBOL"] == sym]
             if not m.empty:
                 ce_w, pe_w = m.iloc[0]["MAX_CE_STRIKE"], m.iloc[0]["MAX_PE_STRIKE"]
+        rebuild_matched_chips()
         show_chart(sym, ce_wall=ce_w, pe_wall=pe_w, note=f"{idx + 1}/{len(matches)} • {note}")
 
     def on_shortlist(e):
         if state["current_symbol"] and state["current_png"]:
-            state["shortlisted"][state["current_symbol"]] = state["current_png"]
+            sym = state["current_symbol"]
+            state["shortlisted"][sym] = state["current_png"]
+            state["ignored"].discard(sym)
             shortlist_badge.value = f"Shortlisted: {len(state['shortlisted'])}"
             if state["scan_matches"] and state["current_idx"] + 1 < len(state["scan_matches"]):
                 load_gallery_index(state["current_idx"] + 1)
             else:
+                rebuild_matched_chips()
                 page.update()
 
     def on_discard(e):
+        if state["current_symbol"]:
+            sym = state["current_symbol"]
+            state["ignored"].add(sym)
+            state["shortlisted"].pop(sym, None)
+            shortlist_badge.value = f"Shortlisted: {len(state['shortlisted'])}"
         if state["scan_matches"] and state["current_idx"] + 1 < len(state["scan_matches"]):
             load_gallery_index(state["current_idx"] + 1)
+        else:
+            rebuild_matched_chips()
+            page.update()
 
     def on_folder_picked(e: ft.FilePickerResultEvent):
         if e.path:
@@ -876,7 +947,7 @@ def main(page: ft.Page):
             page.update()
             return
         out_dir = state["export_dir"]
-        dt_tag = datetime.date.today().strftime("%d%m%Y_%H%M")
+        dt_tag = datetime.datetime.now().strftime("%d%m%Y_%H%M")
         out_pdf = os.path.join(out_dir, f"NSE_Shortlisted_{dt_tag}.pdf")
         try:
             os.makedirs(out_dir, exist_ok=True)
@@ -918,7 +989,7 @@ def main(page: ft.Page):
     )
     custom_tickers_tf = ft.TextField(label="Custom Tickers (comma-separated)", hint_text="RELIANCE, TCS, SBIN")
     start_num_tf = ft.TextField(label="Start #", value="1", width=90)
-    batch_size_tf = ft.TextField(label="Batch Size", value="20", width=105)
+    batch_size_tf = ft.TextField(label="Batch Size", value="30", width=105)
 
     # Custom EMAs
     ema1_chk = ft.Checkbox(label="EMA 1", value=True)
@@ -1042,8 +1113,9 @@ def main(page: ft.Page):
     sr_sw = ft.Switch(label="S/R", value=True, on_change=lambda e: state.update({"show_sr": e.control.value}))
     dark_sw = ft.Switch(label="Dark", value=True, on_change=lambda e: state.update({"dark_chart": e.control.value}))
 
-    scan_status = ft.Text("Ready to scan with your custom rules.", size=12, color=ft.Colors.BLUE_GREY_300)
-    scan_loader = ft.ProgressRing(visible=False, width=20, height=20)
+    scan_status = ft.Text("Ready for fast parallel scan.", size=12, color=ft.Colors.BLUE_GREY_300)
+    scan_progress = ft.ProgressBar(value=0, visible=False)
+    stop_btn = ft.OutlinedButton("Stop", icon=ft.Icons.STOP, visible=False, on_click=lambda _: state.update({"stop_scan": True}))
 
     def build_scan_config():
         return {
@@ -1070,7 +1142,18 @@ def main(page: ft.Page):
         }
 
     def on_run_scan(e):
-        scan_loader.visible = True
+        if state["is_scanning"]:
+            return
+        state["is_scanning"] = True
+        state["stop_scan"] = False
+        state["scan_matches"] = []
+        state["ignored"] = set()
+        state["current_idx"] = 0
+        matched_chips_row.controls.clear()
+        matched_header.visible = False
+        scan_progress.value = 0
+        scan_progress.visible = True
+        stop_btn.visible = True
         scan_status.value = f"Fetching {universe_dd.value} constituents..."
         page.update()
 
@@ -1079,26 +1162,50 @@ def main(page: ft.Page):
                 cfg = build_scan_config()
                 all_syms = fetch_universe_symbols(universe_dd.value, custom_tickers_tf.value)
                 start_i = max(0, int(start_num_tf.value or 1) - 1)
-                b_size = max(1, int(batch_size_tf.value or 20))
+                b_size = max(1, int(batch_size_tf.value or 30))
                 batch = all_syms[start_i : start_i + b_size]
+                total = len(batch)
 
-                matches = []
-                for idx, sym in enumerate(batch, 1):
-                    scan_status.value = f"Scanning {idx}/{len(batch)}: {sym} (Universe: {len(all_syms)})..."
-                    page.update()
-                    ok, note = evaluate_flexible_rules(sym, cfg)
-                    if ok:
-                        matches.append((sym, note))
+                if total == 0:
+                    scan_status.value = "No symbols found in selected range."
+                    return
 
-                state["scan_matches"] = matches
-                state["current_idx"] = 0
-                scan_status.value = f"Done! {len(matches)}/{len(batch)} matched in {universe_dd.value}."
-                if matches:
-                    load_gallery_index(0)
+                done_count = 0
+                first_loaded = False
+
+                with ThreadPoolExecutor(max_workers=6) as executor:
+                    future_map = {executor.submit(evaluate_flexible_rules, sym, cfg): sym for sym in batch}
+                    for fut in as_completed(future_map):
+                        if state["stop_scan"]:
+                            for f in future_map:
+                                f.cancel()
+                            break
+                        sym = future_map[fut]
+                        done_count += 1
+                        try:
+                            ok, note = fut.result()
+                        except Exception:
+                            ok, note = False, ""
+
+                        if ok:
+                            state["scan_matches"].append((sym, note))
+                            rebuild_matched_chips()
+                            if not first_loaded:
+                                first_loaded = True
+                                load_gallery_index(0)
+
+                        scan_progress.value = done_count / total
+                        scan_status.value = f"Fast Scan: {done_count}/{total} checked • {len(state['scan_matches'])} matched"
+                        page.update()
+
+                status_prefix = "Stopped" if state["stop_scan"] else "Done"
+                scan_status.value = f"{status_prefix}! {len(state['scan_matches'])}/{done_count} matched in {universe_dd.value}."
             except Exception as ex:
                 scan_status.value = f"Scan error: {ex}"
             finally:
-                scan_loader.visible = False
+                state["is_scanning"] = False
+                scan_progress.visible = False
+                stop_btn.visible = False
                 page.update()
 
         threading.Thread(target=worker, daemon=True).start()
@@ -1114,7 +1221,13 @@ def main(page: ft.Page):
             rsi_tile,
             bo_tile,
             vol_tile,
-            ft.Row([ft.ElevatedButton("Run Batch Scan", icon=ft.Icons.PLAY_ARROW, bgcolor="#2563eb", color="#fff", on_click=on_run_scan), scan_loader]),
+            ft.Row(
+                [
+                    ft.ElevatedButton("Run Fast Scan", icon=ft.Icons.BOLT, bgcolor="#2563eb", color="#fff", on_click=on_run_scan),
+                    stop_btn,
+                ]
+            ),
+            scan_progress,
             scan_status,
         ],
     )
@@ -1229,7 +1342,6 @@ def main(page: ft.Page):
         state["oi_full_df"] = clean_df
         state["oi_date"] = ddmmyyyy
 
-        # Populate available expiry dates
         exp_dates = sorted(clean_df["EXPIRY"].dropna().unique())
         exp_opts = [ft.dropdown.Option("Earliest (Auto)")] + [
             ft.dropdown.Option(pd.Timestamp(d).strftime("%d-%b-%Y")) for d in exp_dates
@@ -1239,7 +1351,7 @@ def main(page: ft.Page):
 
         sdf = build_oi_summary_from_clean(clean_df, selected_oi_symbols(), "Earliest (Auto)")
         state["oi_summary_df"] = sdf
-        oi_status.value = f"Loaded {len(sdf)} symbols from {fname} ({ddmmyyyy}). Pick any expiry or plot OI & Chg OI."
+        oi_status.value = f"Loaded {len(sdf)} symbols from {fname} ({ddmmyyyy})."
         render_oi_cards(sdf)
 
     def on_auto_fetch_oi(e):
@@ -1350,11 +1462,13 @@ def main(page: ft.Page):
         padding=10,
         content=ft.Column(
             [
+                matched_header,
+                matched_chips_row,
                 ft.Row(
                     [
                         ft.ElevatedButton("Prev", icon=ft.Icons.ARROW_BACK, on_click=lambda _: load_gallery_index(state["current_idx"] - 1)),
                         ft.ElevatedButton("Shortlist", icon=ft.Icons.CHECK, bgcolor="#15803d", color="#fff", on_click=on_shortlist),
-                        ft.OutlinedButton("Next", icon=ft.Icons.CLOSE, on_click=on_discard),
+                        ft.OutlinedButton("Ignore / Next", icon=ft.Icons.CLOSE, on_click=on_discard),
                         ft.OutlinedButton("Save Folder", icon=ft.Icons.FOLDER_OPEN, on_click=lambda _: folder_picker.get_directory_path()),
                         ft.ElevatedButton("Export PDF + PNGs", icon=ft.Icons.PICTURE_AS_PDF, on_click=on_export_pdf_and_images),
                         shortlist_badge,
