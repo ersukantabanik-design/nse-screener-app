@@ -45,8 +45,8 @@ UNIVERSE_URLS = {
     "NIFTY MIDCAP 150": "https://nsearchives.nseindia.com/content/indices/ind_niftymidcap150list.csv",
     "NIFTY SMALLCAP 250": "https://nsearchives.nseindia.com/content/indices/ind_niftysmallcap250list.csv",
     "NIFTY 500": "https://nsearchives.nseindia.com/content/indices/ind_nifty500list.csv",
-    "NIFTY 750 / TOTAL MARKET": "https://nsearchives.nseindia.com/content/indices/ind_niftytotalmarket_list.csv",
-    "ALL NSE STOCKS": "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv",
+    "NIFTY 750": "https://nsearchives.nseindia.com/content/indices/ind_niftytotalmarket_list.csv",
+    "ALL NSE": "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv",
 }
 
 UNIVERSE_CACHE: dict[str, list[str]] = {}
@@ -79,10 +79,10 @@ INDEX_YF_MAP = {
 }
 
 LOOKBACK_BARS = {
-    "1M (20 Days)": 20,
-    "3M (63 Days)": 63,
-    "6M (126 Days)": 126,
-    "1Y (252 Days)": 252,
+    "1M (20D)": 20,
+    "3M (63D)": 63,
+    "6M (126D)": 126,
+    "1Y (252D)": 252,
 }
 
 
@@ -101,6 +101,17 @@ def to_yf_ticker(symbol: str) -> str:
     if sym.endswith(".NS") or sym.startswith("^"):
         return sym
     return f"{sym}.NS"
+
+
+def fmt_oi(val: float) -> str:
+    val = float(val or 0)
+    if val >= 1e7:
+        return f"{val / 1e7:.2f}Cr"
+    if val >= 1e5:
+        return f"{val / 1e5:.1f}L"
+    if val >= 1e3:
+        return f"{val / 1e3:.1f}K"
+    return f"{val:.0f}"
 
 
 def get_default_export_dir() -> str:
@@ -123,7 +134,7 @@ def get_default_export_dir() -> str:
 
 
 def fetch_universe_symbols(universe_name: str, custom_text: str = "") -> list[str]:
-    if universe_name == "CUSTOM TICKERS":
+    if universe_name == "CUSTOM":
         syms = [s.strip().upper() for s in re.split(r"[,\s\n]+", custom_text) if s.strip()]
         return list(dict.fromkeys(syms))
 
@@ -147,7 +158,7 @@ def fetch_universe_symbols(universe_name: str, custom_text: str = "") -> list[st
 
 
 # ==============================================================================
-# 2. TECHNICAL INDICATORS & FLEXIBLE PRO SCREENER ENGINE
+# 2. TECHNICAL INDICATORS & FLEXIBLE PRO SCREENER ENGINE (DAILY 1D EMAs)
 # ==============================================================================
 def compute_rsi(series: pd.Series, period: int = 14) -> pd.Series:
     delta = series.diff()
@@ -155,6 +166,31 @@ def compute_rsi(series: pd.Series, period: int = 14) -> pd.Series:
     loss = (-delta.clip(upper=0)).ewm(alpha=1 / period, adjust=False).mean()
     rs = gain / loss.replace(0, np.nan)
     return 100 - (100 / (1 + rs))
+
+
+def compute_fno_tech_bias(symbol: str) -> tuple[str, str]:
+    """
+    Determines Bullish / Bearish / Neutral technical mode for F&O stocks
+    using Daily (1D) EMA 22, EMA 50, EMA 200 and 1D RSI(14).
+    """
+    df_1d = fetch_ohlcv(symbol, "1d", "2y")
+    if df_1d.empty or len(df_1d) < 55:
+        return "NEUTRAL", "Insufficient 1D data"
+
+    close = df_1d["Close"]
+    c = float(close.iloc[-1])
+    e22 = float(close.ewm(span=22, adjust=False).mean().iloc[-1])
+    e50 = float(close.ewm(span=50, adjust=False).mean().iloc[-1])
+    e200 = float(close.ewm(span=200, adjust=False).mean().iloc[-1]) if len(close) >= 200 else e50
+    rsi = float(compute_rsi(close, 14).iloc[-1])
+
+    if c > e22 and c > e50 and rsi >= 52:
+        ema_tag = ">22/50/200" if c > e200 else ">22/50"
+        return "BULLISH", f"1D RSI {rsi:.1f} | {ema_tag}"
+    if c < e22 and c < e50 and rsi <= 48:
+        ema_tag = "<22/50/200" if c < e200 else "<22/50"
+        return "BEARISH", f"1D RSI {rsi:.1f} | {ema_tag}"
+    return "NEUTRAL", f"1D RSI {rsi:.1f} | Mixed EMAs"
 
 
 def evaluate_flexible_rules(symbol: str, cfg: dict) -> tuple[bool, str]:
@@ -171,7 +207,7 @@ def evaluate_flexible_rules(symbol: str, cfg: dict) -> tuple[bool, str]:
     rule_results = []
     tags = []
 
-    # 1. Custom EMAs
+    # 1. Daily (1D) Custom EMAs
     for ema_item in cfg["emas"]:
         if not ema_item["enabled"]:
             continue
@@ -181,7 +217,7 @@ def evaluate_flexible_rules(symbol: str, cfg: dict) -> tuple[bool, str]:
         ok = (c > ema_val) if cond == "Above" else (c < ema_val)
         rule_results.append(ok)
         if ok:
-            tags.append(f"{'>' if cond == 'Above' else '<'}EMA{p}")
+            tags.append(f"{'>' if cond == 'Above' else '<'}1D EMA{p}")
 
     # 2. Breakout / Breakdown / Consolidation
     lb = cfg["lookback_bars"]
@@ -313,9 +349,7 @@ def fetch_latest_nse_op_bytes(max_lookback_days: int = 7):
                 continue
 
     raise RuntimeError(
-        "Auto-fetch blocked by NSE on this network. "
-        "Download 'F&O - UDiFF Common Bhavcopy' from nseindia.com/all-reports-derivatives "
-        "OR any CSV from nseindia.com/option-chain, then tap 'Upload ZIP/CSV'."
+        "Auto-fetch blocked on this network. Download 'F&O - UDiFF Bhavcopy' or Option Chain CSV, then tap Upload."
     )
 
 
@@ -488,7 +522,7 @@ def build_oi_summary_from_clean(clean_df: pd.DataFrame, target_symbols: list[str
 
 
 # ==============================================================================
-# 4. FAST CACHED OHLCV + CHART ENGINES
+# 4. FAST CACHED OHLCV + CHART ENGINES (LEFT-SIDE OI LABELS & PROFILE BARS)
 # ==============================================================================
 def fetch_ohlcv(symbol: str, interval: str, period: str, use_cache: bool = True) -> pd.DataFrame:
     ticker = to_yf_ticker(symbol)
@@ -539,6 +573,9 @@ def plot_tf_panel(
     title: str,
     ce_wall=None,
     pe_wall=None,
+    ce_oi_val=0,
+    pe_oi_val=0,
+    oi_profile_df: pd.DataFrame = None,
     ema_periods=(22, 50, 200),
     show_ema=True,
     show_sr=True,
@@ -583,21 +620,53 @@ def plot_tf_panel(
         ax_p.axhline(res_lvl, color="#fb7185", linestyle=":", linewidth=1.0, alpha=0.8)
         ax_p.axhline(sup_lvl, color="#34d399", linestyle=":", linewidth=1.0, alpha=0.8)
 
+    # --- Left-Side Horizontal OI Profile Bars (Call Writing Above / Put Writing Below) ---
+    y_min, y_max = ax_p.get_ylim()
+    if oi_profile_df is not None and not oi_profile_df.empty:
+        vis_oi = oi_profile_df[(oi_profile_df["STRIKE"] >= y_min) & (oi_profile_df["STRIKE"] <= y_max)].copy()
+        if not vis_oi.empty:
+            max_oi = max(float(vis_oi["OI_LOTS"].max()), 1.0)
+            bar_h = (y_max - y_min) * 0.016
+            max_bar_w = max(n * 0.22, 8.0)
+
+            ce_vis = vis_oi[vis_oi["OPT_TYPE"] == "CE"].sort_values("OI_LOTS", ascending=False)
+            pe_vis = vis_oi[vis_oi["OPT_TYPE"] == "PE"].sort_values("OI_LOTS", ascending=False)
+            top_ce_strikes = set(ce_vis.head(3)["STRIKE"].tolist())
+            top_pe_strikes = set(pe_vis.head(3)["STRIKE"].tolist())
+
+            for _, row in ce_vis.iterrows():
+                st, oi_v = float(row["STRIKE"]), float(row["OI_LOTS"])
+                bw = (oi_v / max_oi) * max_bar_w
+                ax_p.barh(st + bar_h * 0.45, bw, height=bar_h, left=-1, color="#ef4444", alpha=0.45, zorder=1)
+                if st in top_ce_strikes and st != ce_wall:
+                    ax_p.text(-0.6 + bw, st + bar_h * 0.45, f" CE {fmt_oi(oi_v)}", color="#fca5a5", fontsize=6.8, va="center", ha="left", zorder=5)
+
+            for _, row in pe_vis.iterrows():
+                st, oi_v = float(row["STRIKE"]), float(row["OI_LOTS"])
+                bw = (oi_v / max_oi) * max_bar_w
+                ax_p.barh(st - bar_h * 0.45, bw, height=bar_h, left=-1, color="#22c55e", alpha=0.45, zorder=1)
+                if st in top_pe_strikes and st != pe_wall:
+                    ax_p.text(-0.6 + bw, st - bar_h * 0.45, f" PE {fmt_oi(oi_v)}", color="#86efac", fontsize=6.8, va="center", ha="left", zorder=5)
+
+    # --- Dotted Straight Lines + LEFT-SIDE Labels (Today's Candles Stay 100% Clear) ---
     if ce_wall and ce_wall > 0:
-        ax_p.axhline(ce_wall, color="#f43f5e", linestyle="--", linewidth=1.6, zorder=5)
-        ax_p.text(n - 1, ce_wall, f" MAX CE OI (Cap): {ce_wall:,.0f} ", color="#fff", backgroundcolor="#be123c", fontsize=8, fontweight="bold", ha="right", va="bottom", zorder=6)
+        ax_p.axhline(ce_wall, color="#f43f5e", linestyle=":", linewidth=1.6, zorder=5)
+        ce_lbl = f" MAX CE: {ce_wall:,.0f} ({fmt_oi(ce_oi_val)}) " if ce_oi_val else f" MAX CE: {ce_wall:,.0f} "
+        ax_p.text(0, ce_wall, ce_lbl, color="#fff", backgroundcolor="#be123c", fontsize=7.8, fontweight="bold", ha="left", va="bottom", zorder=6)
     if pe_wall and pe_wall > 0:
-        ax_p.axhline(pe_wall, color="#10b981", linestyle="--", linewidth=1.6, zorder=5)
-        ax_p.text(n - 1, pe_wall, f" MAX PE OI (Floor): {pe_wall:,.0f} ", color="#fff", backgroundcolor="#047857", fontsize=8, fontweight="bold", ha="right", va="top", zorder=6)
+        ax_p.axhline(pe_wall, color="#10b981", linestyle=":", linewidth=1.6, zorder=5)
+        pe_lbl = f" MAX PE: {pe_wall:,.0f} ({fmt_oi(pe_oi_val)}) " if pe_oi_val else f" MAX PE: {pe_wall:,.0f} "
+        ax_p.text(0, pe_wall, pe_lbl, color="#fff", backgroundcolor="#047857", fontsize=7.8, fontweight="bold", ha="left", va="top", zorder=6)
 
     ax_p.axhline(c[-1], color="#94a3b8", linestyle=":", linewidth=0.9)
     ax_p.set_title(f"{title}  |  LTP: {c[-1]:,.2f}", color=fg, fontsize=10, fontweight="bold", loc="left", pad=4)
     ax_p.grid(True, color=grid_c, linewidth=0.5, alpha=0.8)
     ax_p.tick_params(colors=fg, labelsize=8)
     ax_p.yaxis.tick_right()
-    ax_p.set_xlim(-1, n + 1)
+    ax_p.set_xlim(-1, n + 2)
     ax_p.set_xticklabels([])
 
+    # Dedicated Volume Panel
     v_cols = [up_c if c[i] >= o[i] else dn_c for i in range(n)]
     if np.nanmax(v) > 0:
         ax_v.bar(x, v, width=0.65, color=v_cols, alpha=0.82, zorder=2)
@@ -609,7 +678,7 @@ def plot_tf_panel(
     ax_v.grid(True, color=grid_c, linewidth=0.4, alpha=0.6)
     ax_v.tick_params(colors=fg, labelsize=7)
     ax_v.yaxis.tick_right()
-    ax_v.set_xlim(-1, n + 1)
+    ax_v.set_xlim(-1, n + 2)
 
     date_col = df.columns[0]
     ticks = np.linspace(0, n - 1, min(6, n), dtype=int)
@@ -626,6 +695,9 @@ def generate_chart_png_bytes(
     symbol: str,
     ce_wall=None,
     pe_wall=None,
+    ce_oi_val=0,
+    pe_oi_val=0,
+    oi_profile_df: pd.DataFrame = None,
     include_monthly=False,
     ema_periods=(22, 50, 200),
     show_ema=True,
@@ -633,14 +705,13 @@ def generate_chart_png_bytes(
     dark_mode=True,
 ) -> bytes:
     tfs = [
-        ("1H (Hourly + Hourly Vol)", "60m", "30d"),
-        ("1D (Daily + Daily Vol)", "1d", "2y"),
-        ("1W (Weekly + Weekly Vol)", "1wk", "3y"),
+        ("1H (Hourly + Vol)", "60m", "30d"),
+        ("1D (Daily + Vol)", "1d", "2y"),
+        ("1W (Weekly + Vol)", "1wk", "3y"),
     ]
     if include_monthly:
-        tfs.append(("1M (Monthly + Monthly Vol)", "1mo", "10y"))
+        tfs.append(("1M (Monthly + Vol)", "1mo", "10y"))
 
-    # Fetch all chart timeframes in parallel
     with ThreadPoolExecutor(max_workers=len(tfs)) as ex:
         dfs = list(ex.map(lambda item: fetch_ohlcv(symbol, item[1], item[2]), tfs))
 
@@ -657,13 +728,14 @@ def generate_chart_png_bytes(
         facecolor=bg,
     )
 
-    oi_txt = f"  |  OI Floor: {pe_wall:,.0f} PE  •  OI Cap: {ce_wall:,.0f} CE" if (ce_wall or pe_wall) else ""
-    fig.suptitle(f"{symbol.upper()}{oi_txt}", color="#f8fafc" if dark_mode else "#0f172a", fontsize=12, fontweight="bold", y=0.995)
+    oi_txt = f"  |  PE Floor: {pe_wall:,.0f} ({fmt_oi(pe_oi_val)})  •  CE Cap: {ce_wall:,.0f} ({fmt_oi(ce_oi_val)})" if (ce_wall or pe_wall) else ""
+    fig.suptitle(f"{symbol.upper()}{oi_txt}", color="#f8fafc" if dark_mode else "#0f172a", fontsize=11.5, fontweight="bold", y=0.995)
 
     for idx, ((label, _, _), df) in enumerate(zip(tfs, dfs)):
         plot_tf_panel(
             axes[idx * 2], axes[idx * 2 + 1], df, label,
-            ce_wall=ce_wall, pe_wall=pe_wall, ema_periods=ema_periods,
+            ce_wall=ce_wall, pe_wall=pe_wall, ce_oi_val=ce_oi_val, pe_oi_val=pe_oi_val,
+            oi_profile_df=oi_profile_df, ema_periods=ema_periods,
             show_ema=show_ema, show_sr=show_sr, dark_mode=dark_mode,
         )
 
@@ -756,17 +828,18 @@ def generate_oi_bar_chart_png(
 
 
 # ==============================================================================
-# 5. FLET MOBILE-SAFE UI (LIVE STREAMING SCAN + INSTANT SHORTLISTING)
+# 5. FLET MOBILE-SAFE UI (CRISP FIT + LIVE SCAN + F&O TECH BIAS)
 # ==============================================================================
 def main(page: ft.Page):
     page.title = "NSE Trending OI"
     page.theme_mode = ft.ThemeMode.DARK
-    page.padding = 12
+    page.padding = 10
     page.scroll = ft.ScrollMode.AUTO
 
     state = {
         "oi_summary_df": pd.DataFrame(),
         "oi_full_df": pd.DataFrame(),
+        "oi_tech_map": {},  # symbol -> (BULLISH/BEARISH/NEUTRAL, detail)
         "oi_date": datetime.date.today().strftime("%d%m%Y"),
         "export_dir": get_default_export_dir(),
         "dark_chart": True,
@@ -783,8 +856,7 @@ def main(page: ft.Page):
         "is_scanning": False,
     }
 
-    # --- Live Matched Stocks Bar + Shared Chart Viewer ---
-    matched_header = ft.Text("Live Matched Stocks (Tap any stock to review immediately):", size=12, weight=ft.FontWeight.BOLD, color=ft.Colors.CYAN_300, visible=False)
+    matched_header = ft.Text("Live Matched Stocks (Tap any to review):", size=12, weight=ft.FontWeight.BOLD, color=ft.Colors.CYAN_300, visible=False)
     matched_chips_row = ft.Row(wrap=True, spacing=6, run_spacing=6)
 
     chart_status = ft.Text(f"Export Folder: {state['export_dir']}", size=11, color=ft.Colors.BLUE_GREY_300)
@@ -802,47 +874,59 @@ def main(page: ft.Page):
         except Exception:
             return (22, 50, 200)
 
+    def get_symbol_oi_profile(symbol: str, selected_expiry: str = "Earliest (Auto)") -> pd.DataFrame:
+        full_df = state["oi_full_df"]
+        if full_df.empty:
+            return pd.DataFrame()
+        sub = full_df[full_df["SYMBOL"] == symbol.upper()]
+        if sub.empty:
+            return pd.DataFrame()
+        if selected_expiry and selected_expiry != "Earliest (Auto)":
+            return sub[sub["EXPIRY"].dt.strftime("%d-%b-%Y") == selected_expiry]
+        earliest = sub["EXPIRY"].min()
+        return sub[sub["EXPIRY"] == earliest]
+
     def rebuild_matched_chips():
         matched_chips_row.controls.clear()
         matches = state["scan_matches"]
         matched_header.visible = len(matches) > 0
         for idx, (sym, _) in enumerate(matches):
             if sym in state["shortlisted"]:
-                bg = "#15803d"
-                label = f"✓ {sym}"
+                bg, label = "#15803d", f"✓ {sym}"
             elif sym in state["ignored"]:
-                bg = "#475569"
-                label = f"✕ {sym}"
+                bg, label = "#475569", f"✕ {sym}"
             elif idx == state["current_idx"]:
-                bg = "#2563eb"
-                label = f"▶ {sym}"
+                bg, label = "#2563eb", f"▶ {sym}"
             else:
-                bg = "#1e293b"
-                label = sym
+                bg, label = "#1e293b", sym
 
             matched_chips_row.controls.append(
                 ft.ElevatedButton(
                     label,
                     bgcolor=bg,
                     color="#ffffff",
-                    height=32,
-                    style=ft.ButtonStyle(padding=ft.padding.symmetric(horizontal=10, vertical=0)),
+                    height=30,
+                    style=ft.ButtonStyle(padding=ft.padding.symmetric(horizontal=9, vertical=0)),
                     on_click=lambda e, i=idx: load_gallery_index(i),
                 )
             )
 
-    def show_chart(symbol: str, ce_wall=None, pe_wall=None, note: str = ""):
+    def show_chart(symbol: str, ce_wall=None, pe_wall=None, ce_oi_val=0, pe_oi_val=0, note: str = ""):
         chart_loader.visible = True
         chart_img.visible = False
-        chart_status.value = f"Loading 1H / 1D / 1W + Volume for {symbol}..."
+        chart_status.value = f"Loading 1H/1D/1W + Vol for {symbol}..."
         page.update()
 
         def worker():
             try:
+                oi_prof = get_symbol_oi_profile(symbol, oi_expiry_dd.value)
                 png = generate_chart_png_bytes(
                     symbol,
                     ce_wall=ce_wall,
                     pe_wall=pe_wall,
+                    ce_oi_val=ce_oi_val,
+                    pe_oi_val=pe_oi_val,
+                    oi_profile_df=oi_prof,
                     include_monthly=state["include_monthly"],
                     ema_periods=get_active_ema_periods(),
                     show_ema=state["show_ema"],
@@ -865,7 +949,7 @@ def main(page: ft.Page):
     def show_oi_bar_chart(symbol: str):
         chart_loader.visible = True
         chart_img.visible = False
-        chart_status.value = f"Plotting OI & Change-in-OI for {symbol}..."
+        chart_status.value = f"Plotting OI & Chg-in-OI for {symbol}..."
         page.update()
 
         def worker():
@@ -884,7 +968,7 @@ def main(page: ft.Page):
                 state["current_symbol"] = f"{symbol}_OI"
                 chart_img.src_base64 = base64.b64encode(png).decode("utf-8")
                 chart_img.visible = True
-                chart_status.value = f"{symbol} OI & Change-in-OI ({oi_expiry_dd.value}) loaded."
+                chart_status.value = f"{symbol} OI & Chg-in-OI ({oi_expiry_dd.value}) loaded."
             except Exception as ex:
                 chart_status.value = f"OI Chart error ({symbol}): {ex}"
             finally:
@@ -900,13 +984,14 @@ def main(page: ft.Page):
         idx = max(0, min(idx, len(matches) - 1))
         state["current_idx"] = idx
         sym, note = matches[idx]
-        ce_w, pe_w = None, None
+        ce_w, pe_w, ce_v, pe_v = None, None, 0, 0
         if not state["oi_summary_df"].empty:
             m = state["oi_summary_df"][state["oi_summary_df"]["SYMBOL"] == sym]
             if not m.empty:
                 ce_w, pe_w = m.iloc[0]["MAX_CE_STRIKE"], m.iloc[0]["MAX_PE_STRIKE"]
+                ce_v, pe_v = m.iloc[0]["MAX_CE_OI"], m.iloc[0]["MAX_PE_OI"]
         rebuild_matched_chips()
-        show_chart(sym, ce_wall=ce_w, pe_wall=pe_w, note=f"{idx + 1}/{len(matches)} • {note}")
+        show_chart(sym, ce_wall=ce_w, pe_wall=pe_w, ce_oi_val=ce_v, pe_oi_val=pe_v, note=f"{idx + 1}/{len(matches)} • {note}")
 
     def on_shortlist(e):
         if state["current_symbol"] and state["current_png"]:
@@ -935,7 +1020,7 @@ def main(page: ft.Page):
     def on_folder_picked(e: ft.FilePickerResultEvent):
         if e.path:
             state["export_dir"] = e.path
-            chart_status.value = f"Export folder set to: {e.path}"
+            chart_status.value = f"Export folder: {e.path}"
             page.update()
 
     folder_picker = ft.FilePicker(on_result=on_folder_picked)
@@ -943,7 +1028,7 @@ def main(page: ft.Page):
 
     def on_export_pdf_and_images(e):
         if not state["shortlisted"]:
-            chart_status.value = "Shortlist at least 1 chart first before exporting."
+            chart_status.value = "Shortlist at least 1 chart first."
             page.update()
             return
         out_dir = state["export_dir"]
@@ -960,15 +1045,16 @@ def main(page: ft.Page):
             imgs[0].save(out_pdf, save_all=True, append_images=imgs[1:])
             chart_status.value = f"Saved PDF + {len(imgs)} PNGs in:\n{out_dir}"
         except Exception as ex:
-            chart_status.value = f"Export error: {ex}. Tap 'Save Folder' and pick Downloads."
+            chart_status.value = f"Export error: {ex}. Tap Save Folder -> Downloads."
         page.update()
 
     # ==========================================================================
-    # VIEW 1: PRO FLEXIBLE NSE TRENDING SCREENER
+    # VIEW 1: PRO FLEXIBLE NSE TRENDING SCREENER (MOBILE-FIT LABELS)
     # ==========================================================================
     universe_dd = ft.Dropdown(
-        label="NSE Universe",
+        label="Universe",
         value="NIFTY 50",
+        text_size=12,
         expand=True,
         options=[
             ft.dropdown.Option("NIFTY 50"),
@@ -976,46 +1062,47 @@ def main(page: ft.Page):
             ft.dropdown.Option("NIFTY MIDCAP 150"),
             ft.dropdown.Option("NIFTY SMALLCAP 250"),
             ft.dropdown.Option("NIFTY 500"),
-            ft.dropdown.Option("NIFTY 750 / TOTAL MARKET"),
-            ft.dropdown.Option("ALL NSE STOCKS"),
-            ft.dropdown.Option("CUSTOM TICKERS"),
+            ft.dropdown.Option("NIFTY 750"),
+            ft.dropdown.Option("ALL NSE"),
+            ft.dropdown.Option("CUSTOM"),
         ],
     )
     match_mode_dd = ft.Dropdown(
-        label="Rule Logic",
+        label="Logic",
         value="ALL",
-        width=115,
+        text_size=12,
+        width=92,
         options=[ft.dropdown.Option("ALL"), ft.dropdown.Option("ANY")],
     )
-    custom_tickers_tf = ft.TextField(label="Custom Tickers (comma-separated)", hint_text="RELIANCE, TCS, SBIN")
-    start_num_tf = ft.TextField(label="Start #", value="1", width=90)
-    batch_size_tf = ft.TextField(label="Batch Size", value="30", width=105)
+    custom_tickers_tf = ft.TextField(label="Custom Tickers", hint_text="RELIANCE, TCS, SBIN", text_size=12)
+    start_num_tf = ft.TextField(label="Start #", value="1", width=78, text_size=12)
+    batch_size_tf = ft.TextField(label="Batch", value="30", width=78, text_size=12)
 
-    # Custom EMAs
+    # Daily (1D) Custom EMAs
     ema1_chk = ft.Checkbox(label="EMA 1", value=True)
-    ema1_period = ft.TextField(label="Period", value="22", width=75)
-    ema1_cond = ft.Dropdown(label="Price", value="Above", width=105, options=[ft.dropdown.Option("Above"), ft.dropdown.Option("Below")])
+    ema1_period = ft.TextField(label="Days", value="22", width=68, text_size=12)
+    ema1_cond = ft.Dropdown(label="1D Price", value="Above", width=98, text_size=12, options=[ft.dropdown.Option("Above"), ft.dropdown.Option("Below")])
 
     ema2_chk = ft.Checkbox(label="EMA 2", value=False)
-    ema2_period = ft.TextField(label="Period", value="50", width=75)
-    ema2_cond = ft.Dropdown(label="Price", value="Above", width=105, options=[ft.dropdown.Option("Above"), ft.dropdown.Option("Below")])
+    ema2_period = ft.TextField(label="Days", value="50", width=68, text_size=12)
+    ema2_cond = ft.Dropdown(label="1D Price", value="Above", width=98, text_size=12, options=[ft.dropdown.Option("Above"), ft.dropdown.Option("Below")])
 
     ema3_chk = ft.Checkbox(label="EMA 3", value=True)
-    ema3_period = ft.TextField(label="Period", value="200", width=75)
-    ema3_cond = ft.Dropdown(label="Price", value="Above", width=105, options=[ft.dropdown.Option("Above"), ft.dropdown.Option("Below")])
+    ema3_period = ft.TextField(label="Days", value="200", width=68, text_size=12)
+    ema3_cond = ft.Dropdown(label="1D Price", value="Above", width=98, text_size=12, options=[ft.dropdown.Option("Above"), ft.dropdown.Option("Below")])
 
     ema_tile = ft.ExpansionTile(
-        title=ft.Text("Custom EMA Rules (Above / Below)", weight=ft.FontWeight.BOLD, size=13),
-        subtitle=ft.Text("Mix & match any EMA period (e.g., >200 EMA & <22 EMA)", size=11, color=ft.Colors.BLUE_GREY_300),
+        title=ft.Text("Daily (1D) Custom EMA Rules", weight=ft.FontWeight.BOLD, size=13),
+        subtitle=ft.Text("1D Price Above/Below any EMA period", size=11, color=ft.Colors.BLUE_GREY_300),
         initially_expanded=True,
         controls=[
             ft.Container(
-                padding=8,
+                padding=6,
                 content=ft.Column(
                     [
-                        ft.Row([ema1_chk, ema1_period, ema1_cond], wrap=True),
-                        ft.Row([ema2_chk, ema2_period, ema2_cond], wrap=True),
-                        ft.Row([ema3_chk, ema3_period, ema3_cond], wrap=True),
+                        ft.Row([ema1_chk, ema1_period, ema1_cond], wrap=True, spacing=6),
+                        ft.Row([ema2_chk, ema2_period, ema2_cond], wrap=True, spacing=6),
+                        ft.Row([ema3_chk, ema3_period, ema3_cond], wrap=True, spacing=6),
                     ],
                     spacing=6,
                 ),
@@ -1025,34 +1112,34 @@ def main(page: ft.Page):
 
     # Multi-TF RSI
     rsi_1h_chk = ft.Checkbox(label="1H RSI", value=False)
-    rsi_1h_min = ft.TextField(label="Min", value="55", width=75)
-    rsi_1h_max = ft.TextField(label="Max", value="100", width=75)
+    rsi_1h_min = ft.TextField(label="Min", value="55", width=68, text_size=12)
+    rsi_1h_max = ft.TextField(label="Max", value="100", width=68, text_size=12)
 
     rsi_1d_chk = ft.Checkbox(label="1D RSI", value=False)
-    rsi_1d_min = ft.TextField(label="Min", value="55", width=75)
-    rsi_1d_max = ft.TextField(label="Max", value="100", width=75)
+    rsi_1d_min = ft.TextField(label="Min", value="55", width=68, text_size=12)
+    rsi_1d_max = ft.TextField(label="Max", value="100", width=68, text_size=12)
 
     rsi_1w_chk = ft.Checkbox(label="1W RSI", value=False)
-    rsi_1w_min = ft.TextField(label="Min", value="55", width=75)
-    rsi_1w_max = ft.TextField(label="Max", value="100", width=75)
+    rsi_1w_min = ft.TextField(label="Min", value="55", width=68, text_size=12)
+    rsi_1w_max = ft.TextField(label="Max", value="100", width=68, text_size=12)
 
     rsi_1m_chk = ft.Checkbox(label="1M RSI", value=False)
-    rsi_1m_min = ft.TextField(label="Min", value="55", width=75)
-    rsi_1m_max = ft.TextField(label="Max", value="100", width=75)
+    rsi_1m_min = ft.TextField(label="Min", value="55", width=68, text_size=12)
+    rsi_1m_max = ft.TextField(label="Max", value="100", width=68, text_size=12)
 
     rsi_tile = ft.ExpansionTile(
-        title=ft.Text("Multi-Timeframe RSI (1H / 1D / 1W / 1M)", weight=ft.FontWeight.BOLD, size=13),
-        subtitle=ft.Text("Check any timeframe to filter by Min/Max RSI", size=11, color=ft.Colors.BLUE_GREY_300),
+        title=ft.Text("Multi-TF RSI (1H / 1D / 1W / 1M)", weight=ft.FontWeight.BOLD, size=13),
+        subtitle=ft.Text("Enable any timeframe Min/Max RSI", size=11, color=ft.Colors.BLUE_GREY_300),
         initially_expanded=False,
         controls=[
             ft.Container(
-                padding=8,
+                padding=6,
                 content=ft.Column(
                     [
-                        ft.Row([rsi_1h_chk, rsi_1h_min, rsi_1h_max], wrap=True),
-                        ft.Row([rsi_1d_chk, rsi_1d_min, rsi_1d_max], wrap=True),
-                        ft.Row([rsi_1w_chk, rsi_1w_min, rsi_1w_max], wrap=True),
-                        ft.Row([rsi_1m_chk, rsi_1m_min, rsi_1m_max], wrap=True),
+                        ft.Row([rsi_1h_chk, rsi_1h_min, rsi_1h_max], wrap=True, spacing=6),
+                        ft.Row([rsi_1d_chk, rsi_1d_min, rsi_1d_max], wrap=True, spacing=6),
+                        ft.Row([rsi_1w_chk, rsi_1w_min, rsi_1w_max], wrap=True, spacing=6),
+                        ft.Row([rsi_1m_chk, rsi_1m_min, rsi_1m_max], wrap=True, spacing=6),
                     ],
                     spacing=6,
                 ),
@@ -1062,54 +1149,55 @@ def main(page: ft.Page):
 
     # Breakout / Breakdown / Consolidation
     lookback_dd = ft.Dropdown(
-        label="Consolidation / High-Low Lookback",
-        value="3M (63 Days)",
+        label="Lookback Period",
+        value="3M (63D)",
+        text_size=12,
         options=[ft.dropdown.Option(k) for k in LOOKBACK_BARS.keys()],
     )
-    chk_breakout = ft.Checkbox(label="Breakout (Price > Lookback High)", value=False)
-    chk_about_bo = ft.Checkbox(label="About to Breakout (Within 2% of High)", value=False)
-    chk_tight_consol = ft.Checkbox(label="Tight Consolidation (<15% Range, Near Top)", value=False)
-    chk_breakdown = ft.Checkbox(label="Breakdown (Price < Lookback Low)", value=False)
-    chk_about_bd = ft.Checkbox(label="About to Breakdown (Within 2% of Low)", value=False)
-    chk_hh_hl = ft.Checkbox(label="Trend Reversal (Higher High / Higher Low)", value=False)
+    chk_breakout = ft.Checkbox(label="Breakout (> Lookback High)", value=False)
+    chk_about_bo = ft.Checkbox(label="About to Breakout (Near High)", value=False)
+    chk_tight_consol = ft.Checkbox(label="Tight Consolidation (<15% Range)", value=False)
+    chk_breakdown = ft.Checkbox(label="Breakdown (< Lookback Low)", value=False)
+    chk_about_bd = ft.Checkbox(label="About to Breakdown (Near Low)", value=False)
+    chk_hh_hl = ft.Checkbox(label="Trend Reversal (HH / HL)", value=False)
 
     bo_tile = ft.ExpansionTile(
-        title=ft.Text("Breakout / Breakdown & Consolidation", weight=ft.FontWeight.BOLD, size=13),
-        subtitle=ft.Text("1M / 3M / 6M / 1Y consolidation & breakout sub-options", size=11, color=ft.Colors.BLUE_GREY_300),
+        title=ft.Text("Breakout / Breakdown & Consol.", weight=ft.FontWeight.BOLD, size=13),
+        subtitle=ft.Text("1M / 3M / 6M / 1Y range & breakouts", size=11, color=ft.Colors.BLUE_GREY_300),
         initially_expanded=False,
         controls=[
             ft.Container(
-                padding=8,
+                padding=6,
                 content=ft.Column(
                     [lookback_dd, chk_breakout, chk_about_bo, chk_tight_consol, chk_breakdown, chk_about_bd, chk_hh_hl],
-                    spacing=4,
+                    spacing=2,
                 ),
             )
         ],
     )
 
     # Volume Spike
-    chk_vol_spike = ft.Checkbox(label="Enable Sudden Volume Spike", value=False)
-    vol_mult_tf = ft.TextField(label="Spike (x Avg)", value="1.5", width=110)
-    vol_period_tf = ft.TextField(label="Avg Days", value="20", width=100)
+    chk_vol_spike = ft.Checkbox(label="Enable Volume Spike", value=False)
+    vol_mult_tf = ft.TextField(label="Spike (x)", value="1.5", width=95, text_size=12)
+    vol_period_tf = ft.TextField(label="Avg Days", value="20", width=95, text_size=12)
 
     vol_tile = ft.ExpansionTile(
         title=ft.Text("Volume Spike Filter", weight=ft.FontWeight.BOLD, size=13),
-        subtitle=ft.Text("Custom multiplier vs 20-day / 30-day average volume", size=11, color=ft.Colors.BLUE_GREY_300),
+        subtitle=ft.Text("Multiplier vs N-day avg volume", size=11, color=ft.Colors.BLUE_GREY_300),
         initially_expanded=False,
         controls=[
             ft.Container(
-                padding=8,
+                padding=6,
                 content=ft.Column(
-                    [chk_vol_spike, ft.Row([vol_mult_tf, vol_period_tf], wrap=True)],
+                    [chk_vol_spike, ft.Row([vol_mult_tf, vol_period_tf], wrap=True, spacing=8)],
                     spacing=6,
                 ),
             )
         ],
     )
 
-    monthly_sw = ft.Switch(label="1M Chart", value=False, on_change=lambda e: state.update({"include_monthly": e.control.value}))
-    ema_sw = ft.Switch(label="EMAs", value=True, on_change=lambda e: state.update({"show_ema": e.control.value}))
+    monthly_sw = ft.Switch(label="1M", value=False, on_change=lambda e: state.update({"include_monthly": e.control.value}))
+    ema_sw = ft.Switch(label="EMA", value=True, on_change=lambda e: state.update({"show_ema": e.control.value}))
     sr_sw = ft.Switch(label="S/R", value=True, on_change=lambda e: state.update({"show_sr": e.control.value}))
     dark_sw = ft.Switch(label="Dark", value=True, on_change=lambda e: state.update({"dark_chart": e.control.value}))
 
@@ -1154,7 +1242,7 @@ def main(page: ft.Page):
         scan_progress.value = 0
         scan_progress.visible = True
         stop_btn.visible = True
-        scan_status.value = f"Fetching {universe_dd.value} constituents..."
+        scan_status.value = f"Fetching {universe_dd.value}..."
         page.update()
 
         def worker():
@@ -1167,7 +1255,7 @@ def main(page: ft.Page):
                 total = len(batch)
 
                 if total == 0:
-                    scan_status.value = "No symbols found in selected range."
+                    scan_status.value = "No symbols found."
                     return
 
                 done_count = 0
@@ -1195,11 +1283,11 @@ def main(page: ft.Page):
                                 load_gallery_index(0)
 
                         scan_progress.value = done_count / total
-                        scan_status.value = f"Fast Scan: {done_count}/{total} checked • {len(state['scan_matches'])} matched"
+                        scan_status.value = f"Fast Scan: {done_count}/{total} • {len(state['scan_matches'])} matched"
                         page.update()
 
                 status_prefix = "Stopped" if state["stop_scan"] else "Done"
-                scan_status.value = f"{status_prefix}! {len(state['scan_matches'])}/{done_count} matched in {universe_dd.value}."
+                scan_status.value = f"{status_prefix}! {len(state['scan_matches'])}/{done_count} matched."
             except Exception as ex:
                 scan_status.value = f"Scan error: {ex}"
             finally:
@@ -1214,9 +1302,9 @@ def main(page: ft.Page):
         visible=True,
         spacing=8,
         controls=[
-            ft.Row([universe_dd, match_mode_dd]),
+            ft.Row([universe_dd, match_mode_dd], spacing=6),
             custom_tickers_tf,
-            ft.Row([start_num_tf, batch_size_tf, monthly_sw, ema_sw, sr_sw, dark_sw], wrap=True),
+            ft.Row([start_num_tf, batch_size_tf, monthly_sw, ema_sw, sr_sw, dark_sw], wrap=True, spacing=6),
             ema_tile,
             rsi_tile,
             bo_tile,
@@ -1233,31 +1321,45 @@ def main(page: ft.Page):
     )
 
     # ==========================================================================
-    # VIEW 2: ON-DEMAND SMART MONEY OI TRACKER (EXPIRY + STRIKES + CHG OI)
+    # VIEW 2: SMART MONEY OI TRACKER (+ TECHNICAL BULLISH/BEARISH MODE)
     # ==========================================================================
     oi_scope_dd = ft.Dropdown(
-        label="F&O Universe (On-Demand)",
+        label="F&O Scope",
         value="INDICES",
+        text_size=12,
         expand=True,
         options=[
-            ft.dropdown.Option("INDICES", "Indices Only (Nifty, BankNifty, FinNifty...)"),
-            ft.dropdown.Option("ALL_MAJOR", "Nifty + BankNifty + Major F&O Stocks (47)"),
+            ft.dropdown.Option("INDICES", "Indices (Nifty, BankNifty...)"),
+            ft.dropdown.Option("ALL_MAJOR", "Indices + Major F&O (47)"),
             ft.dropdown.Option("CUSTOM", "Custom F&O Symbol"),
         ],
     )
-    oi_custom_tf = ft.TextField(label="Custom F&O Symbol", hint_text="e.g. RELIANCE")
+    oi_tech_filter_dd = ft.Dropdown(
+        label="Tech Filter",
+        value="ALL",
+        text_size=12,
+        width=125,
+        options=[
+            ft.dropdown.Option("ALL", "All Modes"),
+            ft.dropdown.Option("BULLISH", "Bullish Only"),
+            ft.dropdown.Option("BEARISH", "Bearish Only"),
+            ft.dropdown.Option("NEUTRAL", "Neutral Only"),
+        ],
+    )
+    oi_custom_tf = ft.TextField(label="Custom F&O Symbol", hint_text="e.g. RELIANCE", text_size=12)
     oi_expiry_dd = ft.Dropdown(
         label="Expiry Date",
         value="Earliest (Auto)",
-        width=185,
+        text_size=12,
+        width=155,
         options=[ft.dropdown.Option("Earliest (Auto)")],
     )
-    strikes_above_tf = ft.TextField(label="Strikes Above", value="5", width=115)
-    strikes_below_tf = ft.TextField(label="Strikes Below", value="5", width=115)
+    strikes_above_tf = ft.TextField(label="Above", value="5", width=72, text_size=12)
+    strikes_below_tf = ft.TextField(label="Below", value="5", width=72, text_size=12)
 
     oi_status = ft.Text(
-        "Tap 'Auto-Fetch NSE' (UDiFF Bhavcopy) or upload any NSE Bhavcopy / Option Chain CSV/ZIP.",
-        size=12,
+        "Tap 'Auto-Fetch NSE' or Upload ZIP/CSV. Then tap 'Check Tech Bias' for Bullish/Bearish F&O mode.",
+        size=11.5,
         color=ft.Colors.AMBER_300,
     )
     oi_loader = ft.ProgressRing(visible=False, width=20, height=20)
@@ -1273,15 +1375,26 @@ def main(page: ft.Page):
     def render_oi_cards(sdf: pd.DataFrame):
         oi_cards.controls.clear()
         if sdf.empty:
-            oi_cards.controls.append(ft.Text("No matching symbols for this expiry/universe.", color=ft.Colors.RED_300))
+            oi_cards.controls.append(ft.Text("No matching symbols for this expiry/filter.", color=ft.Colors.RED_300, size=12))
             page.update()
             return
+
+        tech_filter = oi_tech_filter_dd.value
+        shown_count = 0
 
         for _, r in sdf.iterrows():
             sym, ce_s, ce_oi, pe_s, pe_oi, exp, pcr, bias = (
                 r["SYMBOL"], r["MAX_CE_STRIKE"], r["MAX_CE_OI"], r["MAX_PE_STRIKE"],
                 r["MAX_PE_OI"], r["EXPIRY"], r["PCR_WALL"], r["BIAS"],
             )
+            tech_mode, tech_detail = state["oi_tech_map"].get(sym, ("UNCHECKED", ""))
+            if tech_filter != "ALL" and tech_mode != tech_filter:
+                continue
+
+            shown_count += 1
+            tech_bg = "#15803d" if tech_mode == "BULLISH" else ("#b91c1c" if tech_mode == "BEARISH" else "#334155")
+            tech_txt = f"TECH: {tech_mode} ({tech_detail})" if tech_mode != "UNCHECKED" else "TECH: Tap 'Check Tech Bias'"
+
             oi_cards.controls.append(
                 ft.Container(
                     bgcolor="#1e293b",
@@ -1291,39 +1404,59 @@ def main(page: ft.Page):
                         [
                             ft.Row(
                                 [
-                                    ft.Text(f"{sym} ({r['TYPE']})", size=14, weight=ft.FontWeight.BOLD),
+                                    ft.Text(f"{sym} ({r['TYPE']})", size=13.5, weight=ft.FontWeight.BOLD),
                                     ft.Text(f"Exp: {exp}", size=11, color=ft.Colors.BLUE_GREY_300),
-                                    ft.Container(
-                                        content=ft.Text(f"{bias} | PCR {pcr}", size=10, weight=ft.FontWeight.BOLD),
-                                        bgcolor="#0f766e" if pcr >= 1 else "#9f1239",
-                                        padding=ft.padding.symmetric(horizontal=8, vertical=3),
-                                        border_radius=6,
-                                    ),
                                 ],
                                 alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                                 wrap=True,
                             ),
-                            ft.Text(f"Call Wall (Cap): {ce_s:,.0f} CE ({ce_oi:,})" if ce_s else "Call Wall: N/A", size=12, color=ft.Colors.RED_300),
-                            ft.Text(f"Put Wall (Floor): {pe_s:,.0f} PE ({pe_oi:,})" if pe_s else "Put Wall: N/A", size=12, color=ft.Colors.GREEN_300),
+                            ft.Row(
+                                [
+                                    ft.Container(
+                                        content=ft.Text(f"OI: {bias} | PCR {pcr}", size=10, weight=ft.FontWeight.BOLD),
+                                        bgcolor="#0f766e" if pcr >= 1 else "#9f1239",
+                                        padding=ft.padding.symmetric(horizontal=7, vertical=3),
+                                        border_radius=6,
+                                    ),
+                                    ft.Container(
+                                        content=ft.Text(tech_txt, size=10, weight=ft.FontWeight.BOLD),
+                                        bgcolor=tech_bg,
+                                        padding=ft.padding.symmetric(horizontal=7, vertical=3),
+                                        border_radius=6,
+                                    ),
+                                ],
+                                wrap=True,
+                                spacing=6,
+                            ),
+                            ft.Text(f"Call Cap: {ce_s:,.0f} CE ({fmt_oi(ce_oi)})" if ce_s else "Call Cap: N/A", size=11.5, color=ft.Colors.RED_300),
+                            ft.Text(f"Put Floor: {pe_s:,.0f} PE ({fmt_oi(pe_oi)})" if pe_s else "Put Floor: N/A", size=11.5, color=ft.Colors.GREEN_300),
                             ft.Row(
                                 [
                                     ft.ElevatedButton(
-                                        "1H/1D/1W + Walls",
+                                        "Chart + OI Profile",
                                         icon=ft.Icons.CANDLESTICK_CHART,
-                                        on_click=lambda e, s=sym, c=ce_s, p=pe_s, ex=exp: show_chart(s, ce_wall=c, pe_wall=p, note=f"OI Exp {ex}"),
+                                        on_click=lambda e, s=sym, c=ce_s, p=pe_s, cv=ce_oi, pv=pe_oi, ex=exp: show_chart(
+                                            s, ce_wall=c, pe_wall=p, ce_oi_val=cv, pe_oi_val=pv, note=f"OI {ex}"
+                                        ),
                                     ),
                                     ft.OutlinedButton(
-                                        "OI & Chg OI Chart",
+                                        "OI & Chg OI",
                                         icon=ft.Icons.BAR_CHART,
                                         on_click=lambda e, s=sym: show_oi_bar_chart(s),
                                     ),
                                 ],
                                 wrap=True,
+                                spacing=6,
                             ),
                         ],
                         spacing=5,
                     ),
                 )
+            )
+
+        if shown_count == 0:
+            oi_cards.controls.append(
+                ft.Text(f"No {tech_filter} F&O stocks found. Tap 'Check Tech Bias' first or switch to 'All Modes'.", color=ft.Colors.AMBER_300, size=12)
             )
         page.update()
 
@@ -1336,6 +1469,43 @@ def main(page: ft.Page):
 
     oi_expiry_dd.on_change = refresh_oi_view_from_state
     oi_scope_dd.on_change = refresh_oi_view_from_state
+    oi_tech_filter_dd.on_change = lambda _: render_oi_cards(state["oi_summary_df"])
+
+    def on_check_fno_tech_bias(e):
+        if state["oi_summary_df"].empty:
+            oi_status.value = "Fetch or upload NSE OI data first."
+            page.update()
+            return
+        syms = state["oi_summary_df"]["SYMBOL"].tolist()
+        oi_loader.visible = True
+        oi_status.value = f"Checking 1D RSI + EMA Bullish/Bearish bias for {len(syms)} F&O symbols..."
+        page.update()
+
+        def worker():
+            try:
+                done = 0
+                with ThreadPoolExecutor(max_workers=6) as ex:
+                    fmap = {ex.submit(compute_fno_tech_bias, s): s for s in syms}
+                    for fut in as_completed(fmap):
+                        s = fmap[fut]
+                        done += 1
+                        try:
+                            state["oi_tech_map"][s] = fut.result()
+                        except Exception:
+                            state["oi_tech_map"][s] = ("NEUTRAL", "Err")
+                        if done % 3 == 0 or done == len(syms):
+                            oi_status.value = f"Tech Bias checked: {done}/{len(syms)} symbols..."
+                            render_oi_cards(state["oi_summary_df"])
+                bull_n = sum(1 for s in syms if state["oi_tech_map"].get(s, ("", ""))[0] == "BULLISH")
+                bear_n = sum(1 for s in syms if state["oi_tech_map"].get(s, ("", ""))[0] == "BEARISH")
+                oi_status.value = f"Tech Bias Done! Bullish: {bull_n} • Bearish: {bear_n} • Use 'Tech Filter' above."
+            except Exception as ex:
+                oi_status.value = f"Tech check error: {ex}"
+            finally:
+                oi_loader.visible = False
+                render_oi_cards(state["oi_summary_df"])
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def process_oi_bytes(csv_bytes: bytes, ddmmyyyy: str, fname: str):
         clean_df = parse_op_csv_to_clean_df(csv_bytes, source_name=fname)
@@ -1351,7 +1521,7 @@ def main(page: ft.Page):
 
         sdf = build_oi_summary_from_clean(clean_df, selected_oi_symbols(), "Earliest (Auto)")
         state["oi_summary_df"] = sdf
-        oi_status.value = f"Loaded {len(sdf)} symbols from {fname} ({ddmmyyyy})."
+        oi_status.value = f"Loaded {len(sdf)} symbols ({ddmmyyyy}). Tap 'Check Tech Bias' for Bullish/Bearish."
         render_oi_cards(sdf)
 
     def on_auto_fetch_oi(e):
@@ -1416,19 +1586,21 @@ def main(page: ft.Page):
 
     oi_view = ft.Column(
         visible=False,
-        spacing=10,
+        spacing=8,
         controls=[
-            oi_scope_dd,
+            ft.Row([oi_scope_dd, oi_tech_filter_dd], spacing=6),
             oi_custom_tf,
-            ft.Row([oi_expiry_dd, strikes_above_tf, strikes_below_tf], wrap=True),
+            ft.Row([oi_expiry_dd, strikes_above_tf, strikes_below_tf], wrap=True, spacing=6),
             ft.Row(
                 [
                     ft.ElevatedButton("Auto-Fetch NSE", icon=ft.Icons.CLOUD_DOWNLOAD, on_click=on_auto_fetch_oi),
                     ft.OutlinedButton("Upload ZIP/CSV", icon=ft.Icons.UPLOAD_FILE, on_click=lambda _: picker.pick_files(allowed_extensions=["zip", "csv"])),
-                    ft.OutlinedButton("Export Excel", icon=ft.Icons.TABLE_VIEW, on_click=on_export_excel),
+                    ft.ElevatedButton("Check Tech Bias", icon=ft.Icons.ANALYTICS, bgcolor="#0f766e", color="#fff", on_click=on_check_fno_tech_bias),
+                    ft.OutlinedButton("Excel", icon=ft.Icons.TABLE_VIEW, on_click=on_export_excel),
                     oi_loader,
                 ],
                 wrap=True,
+                spacing=6,
             ),
             oi_status,
             ft.Divider(),
@@ -1437,7 +1609,7 @@ def main(page: ft.Page):
     )
 
     # --- Top Mode Switcher ---
-    btn_screener = ft.ElevatedButton("NSE Screener", icon=ft.Icons.TRENDING_UP, bgcolor="#2563eb", color="#ffffff", expand=True)
+    btn_screener = ft.ElevatedButton("Screener", icon=ft.Icons.TRENDING_UP, bgcolor="#2563eb", color="#ffffff", expand=True)
     btn_oi = ft.OutlinedButton("Smart Money OI", icon=ft.Icons.RADAR, expand=True)
 
     def switch_mode(mode: str):
@@ -1452,14 +1624,14 @@ def main(page: ft.Page):
     btn_oi.on_click = lambda _: switch_mode("oi")
 
     page.appbar = ft.AppBar(
-        title=ft.Text("NSE Trending OI", weight=ft.FontWeight.BOLD),
+        title=ft.Text("NSE Trending OI", weight=ft.FontWeight.BOLD, size=18),
         bgcolor="#0f172a",
     )
 
     chart_section = ft.Container(
         bgcolor="#0b1220",
         border_radius=12,
-        padding=10,
+        padding=8,
         content=ft.Column(
             [
                 matched_header,
@@ -1468,13 +1640,14 @@ def main(page: ft.Page):
                     [
                         ft.ElevatedButton("Prev", icon=ft.Icons.ARROW_BACK, on_click=lambda _: load_gallery_index(state["current_idx"] - 1)),
                         ft.ElevatedButton("Shortlist", icon=ft.Icons.CHECK, bgcolor="#15803d", color="#fff", on_click=on_shortlist),
-                        ft.OutlinedButton("Ignore / Next", icon=ft.Icons.CLOSE, on_click=on_discard),
-                        ft.OutlinedButton("Save Folder", icon=ft.Icons.FOLDER_OPEN, on_click=lambda _: folder_picker.get_directory_path()),
-                        ft.ElevatedButton("Export PDF + PNGs", icon=ft.Icons.PICTURE_AS_PDF, on_click=on_export_pdf_and_images),
+                        ft.OutlinedButton("Ignore", icon=ft.Icons.CLOSE, on_click=on_discard),
+                        ft.OutlinedButton("Folder", icon=ft.Icons.FOLDER_OPEN, on_click=lambda _: folder_picker.get_directory_path()),
+                        ft.ElevatedButton("PDF + PNGs", icon=ft.Icons.PICTURE_AS_PDF, on_click=on_export_pdf_and_images),
                         shortlist_badge,
                         chart_loader,
                     ],
                     wrap=True,
+                    spacing=6,
                 ),
                 chart_status,
                 chart_img,
