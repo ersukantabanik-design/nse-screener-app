@@ -288,8 +288,8 @@ def evaluate_flexible_rules(symbol: str, cfg: dict) -> tuple[bool, str]:
     tf_map = [
         ("1H", "60m", "30d", cfg["rsi_1h"]),
         ("1D", "1d", "2y", cfg["rsi_1d"]),
-        ("1W", "1wk", "3y", cfg["rsi_1w"]),
-        ("1M", "1mo", "10y", cfg["rsi_1m"]),
+        ("1W", "1wk", "5y", cfg["rsi_1w"]),
+        ("1M", "1mo", "15y", cfg["rsi_1m"]),
     ]
     for label, interval, period, rcfg in tf_map:
         if not rcfg["enabled"]:
@@ -522,7 +522,7 @@ def build_oi_summary_from_clean(clean_df: pd.DataFrame, target_symbols: list[str
 
 
 # ==============================================================================
-# 4. FAST CACHED OHLCV + CHART ENGINES (LEFT-SIDE OI LABELS & PROFILE BARS)
+# 4. FAST CACHED OHLCV + CHART ENGINES (S/R BADGES + 9M/3Y/10Y + LEFT OI BARS)
 # ==============================================================================
 def fetch_ohlcv(symbol: str, interval: str, period: str, use_cache: bool = True) -> pd.DataFrame:
     ticker = to_yf_ticker(symbol)
@@ -571,6 +571,7 @@ def plot_tf_panel(
     ax_v,
     df: pd.DataFrame,
     title: str,
+    max_bars: int = 120,
     ce_wall=None,
     pe_wall=None,
     ce_oi_val=0,
@@ -596,14 +597,14 @@ def plot_tf_panel(
         return
 
     df_full_close = df["Close"]
-    df = df.tail(90).reset_index()
+    df = df.tail(max_bars).reset_index()
     n = len(df)
     x = np.arange(n)
     o, h, l, c, v = df["Open"].values, df["High"].values, df["Low"].values, df["Close"].values, df["Volume"].values
 
     for i in range(n):
         col = up_c if c[i] >= o[i] else dn_c
-        ax_p.plot([i, i], [l[i], h[i]], color=col, linewidth=1.0, zorder=2)
+        ax_p.plot([i, i], [l[i], h[i]], color=col, linewidth=0.9, zorder=2)
         bh = max(abs(c[i] - o[i]), (h[i] - l[i]) * 0.02 + 1e-6)
         ax_p.add_patch(Rectangle((i - 0.31, min(o[i], c[i])), 0.62, bh, facecolor=col, edgecolor=col, zorder=3))
 
@@ -614,13 +615,25 @@ def plot_tf_panel(
                 e_vals = df_full_close.ewm(span=p, adjust=False).mean().tail(n).values
                 ax_p.plot(x, e_vals, color=col_e, linewidth=1.2, label=f"EMA {p}", zorder=4)
 
-    if show_sr and n >= 20:
-        res_lvl = float(np.max(h[-30:]))
-        sup_lvl = float(np.min(l[-30:]))
-        ax_p.axhline(res_lvl, color="#fb7185", linestyle=":", linewidth=1.0, alpha=0.8)
-        ax_p.axhline(sup_lvl, color="#34d399", linestyle=":", linewidth=1.0, alpha=0.8)
+    # --- Clear Support & Resistance Lines with Price Badges ---
+    if show_sr and n >= 10:
+        sr_win = min(n, 60)
+        res_lvl = float(np.max(h[-sr_win:]))
+        sup_lvl = float(np.min(l[-sr_win:]))
+        ax_p.axhline(res_lvl, color="#fb7185", linestyle="--", linewidth=1.4, alpha=0.95, zorder=4)
+        ax_p.axhline(sup_lvl, color="#34d399", linestyle="--", linewidth=1.4, alpha=0.95, zorder=4)
+        ax_p.text(
+            0, res_lvl, f" R: {res_lvl:,.2f} ",
+            color="#ffffff", backgroundcolor="#e11d48", fontsize=7.5, fontweight="bold",
+            ha="left", va="top", zorder=6,
+        )
+        ax_p.text(
+            0, sup_lvl, f" S: {sup_lvl:,.2f} ",
+            color="#ffffff", backgroundcolor="#059669", fontsize=7.5, fontweight="bold",
+            ha="left", va="bottom", zorder=6,
+        )
 
-    # --- Left-Side Horizontal OI Profile Bars (Call Writing Above / Put Writing Below) ---
+    # --- Left-Side Horizontal OI Profile Bars ---
     y_min, y_max = ax_p.get_ylim()
     if oi_profile_df is not None and not oi_profile_df.empty:
         vis_oi = oi_profile_df[(oi_profile_df["STRIKE"] >= y_min) & (oi_profile_df["STRIKE"] <= y_max)].copy()
@@ -648,7 +661,7 @@ def plot_tf_panel(
                 if st in top_pe_strikes and st != pe_wall:
                     ax_p.text(-0.6 + bw, st - bar_h * 0.45, f" PE {fmt_oi(oi_v)}", color="#86efac", fontsize=6.8, va="center", ha="left", zorder=5)
 
-    # --- Dotted Straight Lines + LEFT-SIDE Labels (Today's Candles Stay 100% Clear) ---
+    # --- Dotted Straight Lines + LEFT-SIDE OI Labels ---
     if ce_wall and ce_wall > 0:
         ax_p.axhline(ce_wall, color="#f43f5e", linestyle=":", linewidth=1.6, zorder=5)
         ce_lbl = f" MAX CE: {ce_wall:,.0f} ({fmt_oi(ce_oi_val)}) " if ce_oi_val else f" MAX CE: {ce_wall:,.0f} "
@@ -704,13 +717,14 @@ def generate_chart_png_bytes(
     show_sr=True,
     dark_mode=True,
 ) -> bytes:
+    # (Title, Interval, Fetch Period, Display Candle Count)
     tfs = [
-        ("1H (Hourly + Vol)", "60m", "30d"),
-        ("1D (Daily + Vol)", "1d", "2y"),
-        ("1W (Weekly + Vol)", "1wk", "3y"),
+        ("1H (Hourly + Vol)", "60m", "30d", 120),
+        ("1D (9M Daily + Vol)", "1d", "2y", 190),
+        ("1W (3Y Weekly + Vol)", "1wk", "5y", 156),
     ]
     if include_monthly:
-        tfs.append(("1M (Monthly + Vol)", "1mo", "10y"))
+        tfs.append(("1M (10Y Monthly + Vol)", "1mo", "15y", 120))
 
     with ThreadPoolExecutor(max_workers=len(tfs)) as ex:
         dfs = list(ex.map(lambda item: fetch_ohlcv(symbol, item[1], item[2]), tfs))
@@ -731,10 +745,11 @@ def generate_chart_png_bytes(
     oi_txt = f"  |  PE Floor: {pe_wall:,.0f} ({fmt_oi(pe_oi_val)})  •  CE Cap: {ce_wall:,.0f} ({fmt_oi(ce_oi_val)})" if (ce_wall or pe_wall) else ""
     fig.suptitle(f"{symbol.upper()}{oi_txt}", color="#f8fafc" if dark_mode else "#0f172a", fontsize=11.5, fontweight="bold", y=0.995)
 
-    for idx, ((label, _, _), df) in enumerate(zip(tfs, dfs)):
+    for idx, ((label, _, _, max_bars), df) in enumerate(zip(tfs, dfs)):
         plot_tf_panel(
             axes[idx * 2], axes[idx * 2 + 1], df, label,
-            ce_wall=ce_wall, pe_wall=pe_wall, ce_oi_val=ce_oi_val, pe_oi_val=pe_oi_val,
+            max_bars=max_bars, ce_wall=ce_wall, pe_wall=pe_wall,
+            ce_oi_val=ce_oi_val, pe_oi_val=pe_oi_val,
             oi_profile_df=oi_profile_df, ema_periods=ema_periods,
             show_ema=show_ema, show_sr=show_sr, dark_mode=dark_mode,
         )
@@ -839,7 +854,7 @@ def main(page: ft.Page):
     state = {
         "oi_summary_df": pd.DataFrame(),
         "oi_full_df": pd.DataFrame(),
-        "oi_tech_map": {},  # symbol -> (BULLISH/BEARISH/NEUTRAL, detail)
+        "oi_tech_map": {},
         "oi_date": datetime.date.today().strftime("%d%m%Y"),
         "export_dir": get_default_export_dir(),
         "dark_chart": True,
