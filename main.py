@@ -1,6 +1,7 @@
 import base64
 import datetime
 import io
+import math
 import os
 import re
 import threading
@@ -159,7 +160,7 @@ def fetch_universe_symbols(universe_name: str, custom_text: str = "") -> list[st
 
 
 # ==============================================================================
-# 2. TECHNICAL INDICATORS & FLEXIBLE PRO SCREENER ENGINE (DAILY 1D EMAs)
+# 2. TECHNICAL INDICATORS, PRICE ACTION CHECKLIST & PRO SCREENER ENGINE
 # ==============================================================================
 def compute_rsi(series: pd.Series, period: int = 14) -> pd.Series:
     delta = series.diff()
@@ -167,6 +168,102 @@ def compute_rsi(series: pd.Series, period: int = 14) -> pd.Series:
     loss = (-delta.clip(upper=0)).ewm(alpha=1 / period, adjust=False).mean()
     rs = gain / loss.replace(0, np.nan)
     return 100 - (100 / (1 + rs))
+
+
+def compute_atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
+    hl = df["High"] - df["Low"]
+    hc = (df["High"] - df["Close"].shift()).abs()
+    lc = (df["Low"] - df["Close"].shift()).abs()
+    tr = pd.concat([hl, hc, lc], axis=1).max(axis=1)
+    return tr.rolling(window=period, min_periods=1).mean()
+
+
+def evaluate_price_action_checklist(symbol: str) -> dict:
+    """Auto-evaluates all 7 Price Action pillars + ATR(14) for a stock."""
+    df_1d = fetch_ohlcv(symbol, "1d", "2y")
+    df_1w = fetch_ohlcv(symbol, "1wk", "5y")
+    if df_1d.empty or len(df_1d) < 35:
+        raise ValueError(f"Insufficient 1D data for {symbol}")
+
+    close = df_1d["Close"]
+    high = df_1d["High"]
+    low = df_1d["Low"]
+    open_p = df_1d["Open"]
+    vol = df_1d["Volume"]
+
+    ltp = float(close.iloc[-1])
+    atr_14 = float(compute_atr(df_1d, 14).iloc[-1])
+    sup_20 = float(low.iloc[-21:-1].min()) if len(low) >= 22 else float(low.min())
+    res_60 = float(high.iloc[-61:-1].max()) if len(high) >= 62 else float(high.max())
+
+    # 1. Market Structure (HH/HL)
+    h_now, h_prev = float(high.tail(10).max()), float(high.iloc[-20:-10].max())
+    l_now, l_prev = float(low.tail(10).min()), float(low.iloc[-20:-10].min())
+    is_hh_hl = bool((h_now > h_prev) and (l_now > l_prev))
+
+    # 2. Key Zone (Near Support or Breakout)
+    is_breakout = bool(ltp > res_60)
+    near_support = bool(ltp <= sup_20 * 1.05)
+    in_key_zone = is_breakout or near_support
+
+    # 3. Multi-Timeframe Alignment (1D + 1W RSI)
+    rsi_d = float(compute_rsi(close, 14).iloc[-1])
+    rsi_w = float(compute_rsi(df_1w["Close"], 14).iloc[-1]) if len(df_1w) >= 16 else 50.0
+    mtf_aligned = bool(rsi_d >= 55 and rsi_w >= 55)
+
+    # 4. Candlestick Pattern (Hammer, Engulfing, Marubozu, Inside Bar)
+    c_rng = float(high.iloc[-1] - low.iloc[-1])
+    body = abs(float(close.iloc[-1] - open_p.iloc[-1]))
+    u_wick = float(high.iloc[-1] - max(close.iloc[-1], open_p.iloc[-1]))
+    l_wick = float(min(close.iloc[-1], open_p.iloc[-1]) - low.iloc[-1])
+    patterns = []
+    if c_rng > 0:
+        if (l_wick > 2 * body) and (u_wick < body * 0.5):
+            patterns.append("Hammer/PinBar")
+        if (close.iloc[-1] > open_p.iloc[-1]) and (close.iloc[-2] < open_p.iloc[-2]) and \
+           (close.iloc[-1] >= open_p.iloc[-2]) and (open_p.iloc[-1] <= close.iloc[-2]):
+            patterns.append("Bullish Engulfing")
+        if (body / c_rng) >= 0.78 and (close.iloc[-1] > open_p.iloc[-1]):
+            patterns.append("Marubozu")
+        if (high.iloc[-1] < high.iloc[-2]) and (low.iloc[-1] > low.iloc[-2]):
+            patterns.append("Inside Bar")
+    has_candle = len(patterns) > 0
+
+    # 5. Clean Breakout / No Fakeout Wick
+    u_wick_ratio = (u_wick / c_rng) if c_rng > 0 else 0.0
+    clean_close = bool(close.iloc[-1] > open_p.iloc[-1] and u_wick_ratio < 0.35)
+    clean_breakout = bool(is_breakout and clean_close)
+
+    # 6. Volume Spike (>= 1.5x 20D avg)
+    avg_vol = float(vol.iloc[-21:-1].mean()) if len(vol) >= 22 else float(vol.mean())
+    vol_ratio = (float(vol.iloc[-1]) / avg_vol) if avg_vol > 0 else 1.0
+    vol_spike = bool(vol_ratio >= 1.5)
+
+    # 7. EMA Alignment & Momentum
+    e22 = float(close.ewm(span=22, adjust=False).mean().iloc[-1])
+    e50 = float(close.ewm(span=50, adjust=False).mean().iloc[-1])
+    ema_rsi_ok = bool(ltp > e22 > e50 and rsi_d >= 60)
+
+    return {
+        "ltp": round(ltp, 2),
+        "support": round(sup_20, 2),
+        "resistance": round(res_60, 2),
+        "atr": round(atr_14, 2),
+        "rsi_d": round(rsi_d, 1),
+        "rsi_w": round(rsi_w, 1),
+        "vol_ratio": round(vol_ratio, 2),
+        "patterns": patterns,
+        "checks": {
+            "structure": is_hh_hl,
+            "zone": in_key_zone,
+            "mtf": mtf_aligned,
+            "candle": has_candle,
+            "breakout": clean_breakout,
+            "volume": vol_spike,
+            "ema_rsi": ema_rsi_ok,
+            "rr_check": False,
+        },
+    }
 
 
 def compute_fno_tech_bias(symbol: str) -> tuple[str, str]:
@@ -599,7 +696,6 @@ def plot_tf_panel(
     x = np.arange(n)
     o, h, l, c, v = df["Open"].values, df["High"].values, df["Low"].values, df["Close"].values, df["Volume"].values
 
-    # Crisp candle bodies & wicks
     body_w = 0.66 if n <= 135 else 0.58
     wick_w = 1.05 if n <= 135 else 0.90
     for i in range(n):
@@ -615,7 +711,6 @@ def plot_tf_panel(
                 e_vals = df_full_close.ewm(span=p, adjust=False).mean().tail(n).values
                 ax_p.plot(x, e_vals, color=col_e, linewidth=1.3, label=f"EMA {p}", zorder=4)
 
-    # Clear Support & Resistance Lines with Price Badges
     if show_sr and n >= 10:
         sr_win = min(n, 60)
         res_lvl = float(np.max(h[-sr_win:]))
@@ -633,7 +728,6 @@ def plot_tf_panel(
             ha="left", va="bottom", zorder=6,
         )
 
-    # Left-Side Horizontal OI Profile Bars
     y_min, y_max = ax_p.get_ylim()
     if oi_profile_df is not None and not oi_profile_df.empty:
         vis_oi = oi_profile_df[(oi_profile_df["STRIKE"] >= y_min) & (oi_profile_df["STRIKE"] <= y_max)].copy()
@@ -661,7 +755,6 @@ def plot_tf_panel(
                 if st in top_pe_strikes and st != pe_wall:
                     ax_p.text(-0.6 + bw, st - bar_h * 0.45, f" PE {fmt_oi(oi_v)}", color="#86efac", fontsize=7.0, va="center", ha="left", zorder=5)
 
-    # Dotted Straight Lines + LEFT-SIDE OI Labels
     if ce_wall and ce_wall > 0:
         ax_p.axhline(ce_wall, color="#f43f5e", linestyle=":", linewidth=1.6, zorder=5)
         ce_lbl = f" MAX CE: {ce_wall:,.0f} ({fmt_oi(ce_oi_val)}) " if ce_oi_val else f" MAX CE: {ce_wall:,.0f} "
@@ -679,7 +772,6 @@ def plot_tf_panel(
     ax_p.set_xlim(-1.5, n + 2.5)
     ax_p.set_xticklabels([])
 
-    # Dedicated Volume Panel
     v_cols = [up_c if c[i] >= o[i] else dn_c for i in range(n)]
     if np.nanmax(v) > 0:
         ax_v.bar(x, v, width=body_w, color=v_cols, alpha=0.84, zorder=2)
@@ -717,9 +809,6 @@ def generate_chart_png_bytes(
     show_sr=True,
     dark_mode=True,
 ) -> bytes:
-    """Thread-safe crisp chart generator using Matplotlib FigureCanvasAgg."""
-    # Balanced candle counts so every candlestick is sharp & uncrowded:
-    # 1H: 80 bars (~2 wks) | 1D: 150 bars (~7.5M) | 1W: 135 bars (~2.6Y) | 1M: 120 bars (10Y)
     tfs = [
         ("1H (Hourly + Vol)", "60m", "30d", 80),
         ("1D (7.5M Daily + Vol)", "1d", "2y", 150),
@@ -845,7 +934,7 @@ def generate_oi_bar_chart_png(
 
 
 # ==============================================================================
-# 5. FLET MOBILE-SAFE UI (FAST SCROLL FEED + CHECKBOXES + INSTANT FLIP)
+# 5. FLET MOBILE-SAFE UI (SCREENER + SMART MONEY OI + SWING CHECKLIST)
 # ==============================================================================
 def main(page: ft.Page):
     page.title = "NSE Trending OI"
@@ -864,9 +953,9 @@ def main(page: ft.Page):
         "show_ema": True,
         "show_sr": True,
         "scan_matches": [],
-        "chart_cache": {},     # symbol -> png_bytes (pre-rendered in background)
-        "feed_refs": {},       # symbol -> (img_control, loader_control, checkbox_control)
-        "review_mode": "feed", # "feed" (All Charts Scrollable) or "flip" (Single Flip)
+        "chart_cache": {},
+        "feed_refs": {},
+        "review_mode": "feed",
         "current_idx": 0,
         "shortlisted": {},
         "ignored": set(),
@@ -874,6 +963,7 @@ def main(page: ft.Page):
         "current_symbol": None,
         "stop_scan": False,
         "is_scanning": False,
+        "last_trade_plan": "",
     }
 
     chart_executor = ThreadPoolExecutor(max_workers=3)
@@ -886,9 +976,238 @@ def main(page: ft.Page):
     chart_loader = ft.ProgressRing(visible=False, width=22, height=22)
     shortlist_badge = ft.Text("Shortlisted: 0", size=12, weight=ft.FontWeight.BOLD, color=ft.Colors.GREEN_300)
 
-    # Multi-Chart Scrollable Feed Container
     feed_column = ft.Column(spacing=12, visible=True)
     flip_container = ft.Column(spacing=8, visible=False)
+
+    # ==========================================================================
+    # VIEW 3: SWING TRADING PRICE ACTION CHECKLIST & ATR RISK CALCULATOR
+    # ==========================================================================
+    cl_symbol_tf = ft.TextField(label="Stock Symbol", value="RELIANCE", width=140, text_size=12)
+    cl_dir_dd = ft.Dropdown(
+        label="Direction",
+        value="Long (Buy)",
+        width=130,
+        text_size=12,
+        options=[ft.dropdown.Option("Long (Buy)"), ft.dropdown.Option("Short (Sell)")],
+    )
+    cl_status = ft.Text("Enter symbol & tap 'Auto-Check' or send from Screener/OI.", size=11.5, color=ft.Colors.CYAN_300)
+    cl_loader = ft.ProgressRing(visible=False, width=18, height=18)
+
+    checklist_defs = [
+        ("structure", "1. Market Structure: Daily HH-HL / BOS Confirmed", 15),
+        ("zone", "2. Key Zone: At Support / Demand / Role-Reversal", 15),
+        ("mtf", "3. Multi-TF: Weekly & Daily RSI >= 55 Aligned", 15),
+        ("candle", "4. Candlestick: Hammer / Engulfing / Marubozu / Inside Bar", 10),
+        ("breakout", "5. Breakout vs Fakeout: Solid Close (No Long Upper Wick)", 15),
+        ("volume", "6. Volume & Smart Money: Volume >= 1.5x 20D Avg", 10),
+        ("ema_rsi", "7. Trend & Momentum: Price > 22 > 50 EMA & RSI >= 60", 10),
+        ("rr_check", "8. Risk-Reward: Min 1:2 R:R before Major Resistance", 10),
+    ]
+
+    cl_boxes = {}
+    verdict_title = ft.Text("Setup Score: 0% — NO TRADE", size=14.5, weight=ft.FontWeight.BOLD, color="#ef4444")
+    verdict_sub = ft.Text("Tick rules below or tap 'Auto-Check' to analyze live price action.", size=11.5, color="#cbd5e1")
+    verdict_card = ft.Container(
+        padding=10,
+        border_radius=10,
+        bgcolor="#450a0a",
+        border=ft.border.all(1, "#ef4444"),
+        content=ft.Column([verdict_title, verdict_sub], spacing=3),
+    )
+
+    def update_cl_score(e=None):
+        score = sum(w for k, _, w in checklist_defs if cl_boxes[k].value)
+        if score >= 80:
+            verdict_title.value = f"Setup Score: {score}% — A+ HIGH PROBABILITY"
+            verdict_title.color = "#22c55e"
+            verdict_sub.value = "Strong Price Action setup. Full position size allowed per risk plan."
+            verdict_card.bgcolor = "#052e16"
+            verdict_card.border = ft.border.all(1, "#22c55e")
+        elif score >= 60:
+            verdict_title.value = f"Setup Score: {score}% — B GRADE (CAUTION)"
+            verdict_title.color = "#f59e0b"
+            verdict_sub.value = "Moderate setup. Wait for Retest or take 50% quantity only."
+            verdict_card.bgcolor = "#451a03"
+            verdict_card.border = ft.border.all(1, "#f59e0b")
+        else:
+            verdict_title.value = f"Setup Score: {score}% — AVOID / FAKEOUT RISK"
+            verdict_title.color = "#ef4444"
+            verdict_sub.value = "Weak setup or Trap risk. Skip this trade."
+            verdict_card.bgcolor = "#450a0a"
+            verdict_card.border = ft.border.all(1, "#ef4444")
+        page.update()
+
+    cl_controls = []
+    for key, lbl, wt in checklist_defs:
+        cb = ft.Checkbox(label=f"{lbl} ({wt}%)", value=False, on_change=update_cl_score)
+        cl_boxes[key] = cb
+        cl_controls.append(cb)
+
+    rm_capital = ft.TextField(label="Capital (₹)", value="100000", width=115, text_size=12)
+    rm_risk_pct = ft.TextField(label="Risk %", value="1.0", width=80, text_size=12)
+    rm_entry = ft.TextField(label="Entry (₹)", value="500", width=105, text_size=12)
+    rm_support = ft.TextField(label="Swing Low/Sup", value="485", width=115, text_size=12)
+    rm_atr = ft.TextField(label="ATR(14)", value="10", width=90, text_size=12)
+    rm_atr_mult = ft.Dropdown(
+        label="ATR Buffer",
+        value="0.5",
+        width=105,
+        text_size=12,
+        options=[
+            ft.dropdown.Option("0.0", "0x Exact"),
+            ft.dropdown.Option("0.5", "0.5x ATR"),
+            ft.dropdown.Option("1.0", "1.0x ATR"),
+        ],
+    )
+
+    rm_output = ft.Text("Tap 'Calculate Plan' to get exact Quantity, ATR Stop-Loss & 1:1 / 1:2 / 1:3 Targets.", size=12, color="#e2e8f0")
+
+    def calculate_swing_risk(e=None):
+        try:
+            cap = float(rm_capital.value or 100000)
+            rpct = float(rm_risk_pct.value or 1.0)
+            entry = float(rm_entry.value)
+            sup = float(rm_support.value)
+            atr = float(rm_atr.value or 0)
+            mult = float(rm_atr_mult.value or 0.5)
+            is_long = (cl_dir_dd.value == "Long (Buy)")
+
+            max_risk = cap * (rpct / 100.0)
+            smart_sl = (sup - atr * mult) if is_long else (sup + atr * mult)
+            rps = (entry - smart_sl) if is_long else (smart_sl - entry)
+            if rps <= 0:
+                rm_output.value = "Error: For Long, Stop-Loss must be below Entry (above for Short)."
+                page.update()
+                return
+
+            qty = math.floor(max_risk / rps)
+            cap_req = qty * entry
+            t1 = entry + rps if is_long else entry - rps
+            t2 = entry + 2 * rps if is_long else entry - 2 * rps
+            t3 = entry + 3 * rps if is_long else entry - 3 * rps
+
+            plan = (
+                f"Stock: {cl_symbol_tf.value.upper()} ({cl_dir_dd.value})\n"
+                f"{verdict_title.value}\n"
+                f"--------------------------------------\n"
+                f"• Max Risk ({rpct}%): ₹{max_risk:,.0f}\n"
+                f"• Smart SL ({mult}x ATR Buffer): ₹{smart_sl:,.2f}\n"
+                f"• Risk / Share: ₹{rps:,.2f}\n"
+                f"• Exact Quantity: {qty} Shares (Cap: ₹{cap_req:,.0f})\n"
+                f"--------------------------------------\n"
+                f"1:1 Break-Even: ₹{t1:,.2f} (Move SL to Entry)\n"
+                f"1:2 Target (Book 50%): ₹{t2:,.2f} (+₹{qty * rps * 2:,.0f})\n"
+                f"1:3 Trail (20 EMA): ₹{t3:,.2f} (+₹{qty * rps * 3:,.0f})"
+            )
+            rm_output.value = plan
+            state["last_trade_plan"] = plan
+            page.update()
+        except Exception as ex:
+            rm_output.value = f"Input Error: {ex}"
+            page.update()
+
+    def auto_analyze_checklist_symbol(sym: str):
+        sym = sym.strip().upper()
+        if not sym:
+            return
+        cl_symbol_tf.value = sym
+        cl_loader.visible = True
+        cl_status.value = f"Analyzing Price Action & ATR(14) for {sym}..."
+        page.update()
+
+        def worker():
+            try:
+                res = evaluate_price_action_checklist(sym)
+                rm_entry.value = str(res["ltp"])
+                rm_support.value = str(res["support"])
+                rm_atr.value = str(res["atr"])
+                for k, v in res["checks"].items():
+                    cl_boxes[k].value = v
+                pat_str = ", ".join(res["patterns"]) if res["patterns"] else "None"
+                cl_status.value = (
+                    f"{sym} Loaded | LTP: ₹{res['ltp']} | Sup: ₹{res['support']} | Res: ₹{res['resistance']} | "
+                    f"1D/1W RSI: {res['rsi_d']}/{res['rsi_w']} | Vol: {res['vol_ratio']}x | Candle: {pat_str}"
+                )
+                update_cl_score()
+                calculate_swing_risk()
+            except Exception as ex:
+                cl_status.value = f"Auto-Check Error ({sym}): {ex}"
+            finally:
+                cl_loader.visible = False
+                page.update()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def send_to_checklist(sym: str):
+        switch_mode("checklist")
+        auto_analyze_checklist_symbol(sym)
+
+    def on_save_trade_plan(e):
+        if not state["last_trade_plan"]:
+            calculate_swing_risk()
+        if not state["last_trade_plan"]:
+            return
+        try:
+            out_dir = state["export_dir"]
+            os.makedirs(out_dir, exist_ok=True)
+            ts = datetime.datetime.now().strftime("%d%m%Y_%H%M")
+            sym_clean = cl_symbol_tf.value.strip().upper().replace(".NS", "")
+            fpath = os.path.join(out_dir, f"SwingPlan_{sym_clean}_{ts}.txt")
+            checked = [f"[x] {lbl}" for k, lbl, _ in checklist_defs if cl_boxes[k].value]
+            with open(fpath, "w", encoding="utf-8") as f:
+                f.write("=== NSE TRENDING OI — SWING TRADE PLAN ===\n")
+                f.write(state["last_trade_plan"] + "\n\n")
+                f.write("Confirmed Price Action Rules:\n")
+                f.write("\n".join(checked) if checked else "None checked")
+            cl_status.value = f"Saved Trade Plan: {fpath}"
+        except Exception as ex:
+            cl_status.value = f"Save error: {ex}"
+        page.update()
+
+    def on_reset_cl(e):
+        for cb in cl_boxes.values():
+            cb.value = False
+        update_cl_score()
+
+    checklist_view = ft.Column(
+        visible=False,
+        spacing=8,
+        controls=[
+            ft.Row(
+                [
+                    cl_symbol_tf,
+                    cl_dir_dd,
+                    ft.ElevatedButton("Auto-Check", icon=ft.Icons.AUTO_FIX_HIGH, bgcolor="#7c3aed", color="#fff", on_click=lambda _: auto_analyze_checklist_symbol(cl_symbol_tf.value)),
+                    cl_loader,
+                ],
+                wrap=True,
+                spacing=6,
+            ),
+            cl_status,
+            verdict_card,
+            ft.Container(
+                bgcolor="#111827",
+                border=ft.border.all(1, "#1e293b"),
+                border_radius=10,
+                padding=8,
+                content=ft.Column(cl_controls, spacing=2),
+            ),
+            ft.Row([ft.OutlinedButton("Reset Checklist", on_click=on_reset_cl)]),
+            ft.Divider(),
+            ft.Text("Smart ATR Stop-Loss & Position Sizing", size=14, weight=ft.FontWeight.BOLD, color=ft.Colors.CYAN_300),
+            ft.Row([rm_capital, rm_risk_pct, rm_entry], wrap=True, spacing=6),
+            ft.Row([rm_support, rm_atr, rm_atr_mult], wrap=True, spacing=6),
+            ft.Row(
+                [
+                    ft.ElevatedButton("Calculate Plan", icon=ft.Icons.CALCULATE, bgcolor="#2563eb", color="#fff", on_click=calculate_swing_risk),
+                    ft.ElevatedButton("Save Plan (.TXT)", icon=ft.Icons.SAVE, bgcolor="#15803d", color="#fff", on_click=on_save_trade_plan),
+                ],
+                wrap=True,
+                spacing=8,
+            ),
+            ft.Container(bgcolor="#1e293b", border_radius=10, padding=10, content=rm_output),
+        ],
+    )
 
     def get_active_ema_periods():
         try:
@@ -970,11 +1289,10 @@ def main(page: ft.Page):
         page.update()
 
     def add_feed_card_and_prerender(sym: str, note: str):
-        """Creates a feed card immediately and pre-renders its crisp PNG in background."""
         img_ctrl = ft.Image(src_base64="", visible=False, fit=ft.ImageFit.CONTAIN)
         loader_ctrl = ft.Row([ft.ProgressRing(width=18, height=18), ft.Text(f"Rendering {sym} chart...", size=11, color=ft.Colors.BLUE_GREY_300)])
         chk_ctrl = ft.Checkbox(
-            label="Save / Shortlist",
+            label="Save",
             value=sym in state["shortlisted"],
             on_change=lambda e, s=sym: toggle_shortlist_symbol(s, e.control.value),
         )
@@ -997,9 +1315,19 @@ def main(page: ft.Page):
                                 spacing=1,
                                 expand=True,
                             ),
+                            ft.ElevatedButton(
+                                "Checklist",
+                                icon=ft.Icons.CHECK_CIRCLE,
+                                bgcolor="#7c3aed",
+                                color="#fff",
+                                height=30,
+                                style=ft.ButtonStyle(padding=ft.padding.symmetric(horizontal=8, vertical=0)),
+                                on_click=lambda e, s=sym: send_to_checklist(s),
+                            ),
                             chk_ctrl,
                         ],
                         alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        wrap=True,
                     ),
                     loader_ctrl,
                     img_ctrl,
@@ -1036,7 +1364,6 @@ def main(page: ft.Page):
                 img_ctrl.visible = True
                 loader_ctrl.visible = False
 
-                # If Flip View is currently showing this symbol, update it immediately
                 if state["review_mode"] == "flip" and state["current_symbol"] == sym:
                     state["current_png"] = png
                     chart_img.src_base64 = img_ctrl.src_base64
@@ -1235,7 +1562,6 @@ def main(page: ft.Page):
     start_num_tf = ft.TextField(label="Start #", value="1", width=78, text_size=12)
     batch_size_tf = ft.TextField(label="Batch", value="30", width=78, text_size=12)
 
-    # Daily (1D) Custom EMAs
     ema1_chk = ft.Checkbox(label="EMA 1", value=True)
     ema1_period = ft.TextField(label="Days", value="22", width=68, text_size=12)
     ema1_cond = ft.Dropdown(label="1D Price", value="Above", width=98, text_size=12, options=[ft.dropdown.Option("Above"), ft.dropdown.Option("Below")])
@@ -1267,7 +1593,6 @@ def main(page: ft.Page):
         ],
     )
 
-    # Multi-TF RSI
     rsi_1h_chk = ft.Checkbox(label="1H RSI", value=False)
     rsi_1h_min = ft.TextField(label="Min", value="55", width=68, text_size=12)
     rsi_1h_max = ft.TextField(label="Max", value="100", width=68, text_size=12)
@@ -1304,7 +1629,6 @@ def main(page: ft.Page):
         ],
     )
 
-    # Breakout / Breakdown / Consolidation
     lookback_dd = ft.Dropdown(
         label="Lookback Period",
         value="3M (63D)",
@@ -1333,7 +1657,6 @@ def main(page: ft.Page):
         ],
     )
 
-    # Volume Spike
     chk_vol_spike = ft.Checkbox(label="Enable Volume Spike", value=False)
     vol_mult_tf = ft.TextField(label="Spike (x)", value="1.5", width=95, text_size=12)
     vol_period_tf = ft.TextField(label="Avg Days", value="20", width=95, text_size=12)
@@ -1590,7 +1913,7 @@ def main(page: ft.Page):
                             ft.Row(
                                 [
                                     ft.ElevatedButton(
-                                        "Chart + OI Profile",
+                                        "Chart + OI",
                                         icon=ft.Icons.CANDLESTICK_CHART,
                                         on_click=lambda e, s=sym, c=ce_s, p=pe_s, cv=ce_oi, pv=pe_oi, ex=exp: show_chart(
                                             s, ce_wall=c, pe_wall=p, ce_oi_val=cv, pe_oi_val=pv, note=f"OI {ex}"
@@ -1600,6 +1923,13 @@ def main(page: ft.Page):
                                         "OI & Chg OI",
                                         icon=ft.Icons.BAR_CHART,
                                         on_click=lambda e, s=sym: show_oi_bar_chart(s),
+                                    ),
+                                    ft.ElevatedButton(
+                                        "Checklist",
+                                        icon=ft.Icons.CHECK_CIRCLE,
+                                        bgcolor="#7c3aed",
+                                        color="#fff",
+                                        on_click=lambda e, s=sym: send_to_checklist(s),
                                     ),
                                 ],
                                 wrap=True,
@@ -1765,20 +2095,23 @@ def main(page: ft.Page):
         ],
     )
 
-    # --- Top Mode Switcher ---
+    # --- Top Mode Switcher (3 Modes) ---
     btn_screener = ft.ElevatedButton("Screener", icon=ft.Icons.TRENDING_UP, bgcolor="#2563eb", color="#ffffff", expand=True)
-    btn_oi = ft.OutlinedButton("Smart Money OI", icon=ft.Icons.RADAR, expand=True)
+    btn_oi = ft.OutlinedButton("Smart OI", icon=ft.Icons.RADAR, expand=True)
+    btn_cl = ft.OutlinedButton("Checklist", icon=ft.Icons.CHECK_CIRCLE, expand=True)
 
     def switch_mode(mode: str):
-        is_scr = (mode == "screener")
-        screener_view.visible = is_scr
-        oi_view.visible = not is_scr
-        btn_screener.bgcolor = "#2563eb" if is_scr else "#1e293b"
-        btn_oi.bgcolor = "#1e293b" if is_scr else "#2563eb"
+        screener_view.visible = (mode == "screener")
+        oi_view.visible = (mode == "oi")
+        checklist_view.visible = (mode == "checklist")
+        btn_screener.bgcolor = "#2563eb" if mode == "screener" else "#1e293b"
+        btn_oi.bgcolor = "#2563eb" if mode == "oi" else "#1e293b"
+        btn_cl.bgcolor = "#7c3aed" if mode == "checklist" else "#1e293b"
         page.update()
 
     btn_screener.on_click = lambda _: switch_mode("screener")
     btn_oi.on_click = lambda _: switch_mode("oi")
+    btn_cl.on_click = lambda _: switch_mode("checklist")
 
     # --- Review Mode Switcher (All Charts Feed vs Single Flip) ---
     btn_feed_mode = ft.ElevatedButton("All Charts Feed", icon=ft.Icons.VIEW_AGENDA, bgcolor="#0284c7", color="#fff")
@@ -1804,6 +2137,13 @@ def main(page: ft.Page):
                 ft.ElevatedButton("Prev", icon=ft.Icons.ARROW_BACK, on_click=lambda _: load_gallery_index(state["current_idx"] - 1)),
                 ft.ElevatedButton("Shortlist", icon=ft.Icons.CHECK, bgcolor="#15803d", color="#fff", on_click=on_shortlist),
                 ft.OutlinedButton("Ignore / Next", icon=ft.Icons.CLOSE, on_click=on_discard),
+                ft.ElevatedButton(
+                    "Checklist",
+                    icon=ft.Icons.CHECK_CIRCLE,
+                    bgcolor="#7c3aed",
+                    color="#fff",
+                    on_click=lambda _: send_to_checklist(state["current_symbol"].replace("_OI", "")) if state["current_symbol"] else None,
+                ),
                 chart_loader,
             ],
             wrap=True,
@@ -1847,10 +2187,11 @@ def main(page: ft.Page):
     )
 
     page.add(
-        ft.Row([btn_screener, btn_oi], spacing=8),
+        ft.Row([btn_screener, btn_oi, btn_cl], spacing=6),
         ft.Divider(),
         screener_view,
         oi_view,
+        checklist_view,
         ft.Divider(),
         chart_section,
     )
