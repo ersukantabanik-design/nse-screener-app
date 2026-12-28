@@ -13,7 +13,6 @@ import matplotlib
 import numpy as np
 import pandas as pd
 import requests
-import yfinance as yf
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from matplotlib.patches import Rectangle
@@ -46,7 +45,10 @@ OHLCV_CACHE: dict[tuple[str, str, str], pd.DataFrame] = {}
 FUNDA_CACHE: dict[str, dict] = {}
 _CACHE_LOCK = threading.Lock()
 _UI_LOCK = threading.Lock()
+_CRUMB_LOCK = threading.Lock()
 _THREAD_LOCAL = threading.local()
+_YF_CRUMB_SESSION = None
+_YF_CRUMB = None
 
 INDICES_LIST = ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50"]
 MAJOR_FNO_STOCKS = [
@@ -78,6 +80,35 @@ def get_yf_session() -> requests.Session:
         s.headers.update(YF_HEADERS)
         _THREAD_LOCAL.session = s
     return _THREAD_LOCAL.session
+
+
+def get_yf_crumb_session(force_refresh: bool = False):
+    """Lightweight pure-requests Yahoo Finance crumb session (no yfinance needed)."""
+    global _YF_CRUMB_SESSION, _YF_CRUMB
+    with _CRUMB_LOCK:
+        if _YF_CRUMB_SESSION is not None and _YF_CRUMB and not force_refresh:
+            return _YF_CRUMB_SESSION, _YF_CRUMB
+        s = requests.Session()
+        s.headers.update(YF_HEADERS)
+        try:
+            s.get("https://fc.yahoo.com", timeout=10)
+        except Exception:
+            pass
+        crumb = ""
+        for url in (
+            "https://query1.finance.yahoo.com/v1/test/getcrumb",
+            "https://query2.finance.yahoo.com/v1/test/getcrumb",
+        ):
+            try:
+                r = s.get(url, timeout=10)
+                if r.status_code == 200 and r.text and "Unauthorized" not in r.text:
+                    crumb = r.text.strip()
+                    break
+            except Exception:
+                continue
+        _YF_CRUMB_SESSION = s
+        _YF_CRUMB = crumb
+        return s, crumb
 
 
 def to_yf_ticker(symbol: str) -> str:
@@ -139,8 +170,38 @@ def fetch_universe_symbols(universe_name: str, custom_text: str = "") -> list[st
 
 
 # ==============================================================================
-# 2. FUNDAMENTAL PROS & CONS ENGINE (CACHED, SECTOR-SMART)
+# 2. FUNDAMENTAL PROS & CONS ENGINE (PURE REQUESTS, CACHED, SECTOR-SMART)
 # ==============================================================================
+def _raw(d: dict, key: str):
+    if not isinstance(d, dict):
+        return None
+    val = d.get(key)
+    if isinstance(val, dict):
+        return val.get("raw")
+    return val
+
+
+def _fetch_yf_fundamentals_raw(symbol: str) -> dict:
+    ticker = to_yf_ticker(symbol)
+    modules = "summaryDetail,financialData,defaultKeyStatistics,assetProfile"
+    s, crumb = get_yf_crumb_session()
+    params = {"modules": modules}
+    if crumb:
+        params["crumb"] = crumb
+
+    url = f"https://query2.finance.yahoo.com/v10/finance/quoteSummary/{ticker}"
+    resp = s.get(url, params=params, timeout=12)
+    if resp.status_code in (401, 403):
+        s, crumb = get_yf_crumb_session(force_refresh=True)
+        if crumb:
+            params["crumb"] = crumb
+        resp = s.get(url, params=params, timeout=12)
+    resp.raise_for_status()
+    data = resp.json()
+    res_list = data.get("quoteSummary", {}).get("result") or []
+    return res_list[0] if res_list else {}
+
+
 def analyze_fundamentals(symbol: str, pa_direction: str = None) -> dict:
     sym = symbol.strip().upper()
     with _CACHE_LOCK:
@@ -154,31 +215,36 @@ def analyze_fundamentals(symbol: str, pa_direction: str = None) -> dict:
         return {"symbol": sym, "error": "Fundamentals N/A for Indices."}
 
     try:
-        info = yf.Ticker(to_yf_ticker(sym)).info or {}
-        if not info:
-            return {"symbol": sym, "error": "No fundamental data returned."}
+        raw_data = _fetch_yf_fundamentals_raw(sym)
+        if not raw_data:
+            return {"symbol": sym, "error": "No fundamental data available for this symbol."}
 
-        sector = str(info.get("sector") or "Unknown")
-        is_fin = ("financial" in sector.lower()) or ("bank" in str(info.get("industry") or "").lower())
+        sd = raw_data.get("summaryDetail") or {}
+        fd = raw_data.get("financialData") or {}
+        ks = raw_data.get("defaultKeyStatistics") or {}
+        ap = raw_data.get("assetProfile") or {}
 
-        pe = info.get("trailingPE")
-        fwd_pe = info.get("forwardPE")
-        pb = info.get("priceToBook")
-        roe = info.get("returnOnEquity")
-        op_m = info.get("operatingMargins")
-        rev_g = info.get("revenueGrowth")
-        earn_g = info.get("earningsGrowth")
-        de_raw = info.get("debtToEquity")
+        sector = str(ap.get("sector") or "Unknown")
+        industry = str(ap.get("industry") or "")
+        is_fin = ("financial" in sector.lower()) or ("bank" in industry.lower())
+
+        pe = _raw(sd, "trailingPE")
+        fwd_pe = _raw(sd, "forwardPE") or _raw(ks, "forwardPE")
+        pb = _raw(ks, "priceToBook")
+        roe = _raw(fd, "returnOnEquity")
+        op_m = _raw(fd, "operatingMargins")
+        rev_g = _raw(fd, "revenueGrowth")
+        earn_g = _raw(fd, "earningsGrowth")
+        de_raw = _raw(fd, "debtToEquity")
         de = (de_raw / 100.0) if (de_raw is not None and de_raw > 10) else de_raw
-        curr_r = info.get("currentRatio")
-        fcf = info.get("freeCashflow")
-        div_y = info.get("dividendYield")
-        insider = info.get("heldPercentInsiders")
+        curr_r = _raw(fd, "currentRatio")
+        fcf = _raw(fd, "freeCashflow")
+        div_y = _raw(sd, "dividendYield")
+        insider = _raw(ks, "heldPercentInsiders")
 
         score = 50
         pros, cons = [], []
 
-        # 1. Growth
         if rev_g is not None:
             if rev_g >= 0.12:
                 score += 10
@@ -194,7 +260,6 @@ def analyze_fundamentals(symbol: str, pa_direction: str = None) -> dict:
                 score -= 10
                 cons.append(f"Declining Earnings: {earn_g * 100:.1f}% YoY")
 
-        # 2. Profitability
         if roe is not None:
             if roe >= 0.15:
                 score += 12
@@ -210,7 +275,6 @@ def analyze_fundamentals(symbol: str, pa_direction: str = None) -> dict:
                 score -= 6
                 cons.append(f"Thin Operating Margin ({op_m * 100:.1f}%)")
 
-        # 3. Valuation
         if pe is not None and pe > 0:
             if pe <= 25:
                 score += 8
@@ -222,7 +286,6 @@ def analyze_fundamentals(symbol: str, pa_direction: str = None) -> dict:
                 score += 4
                 pros.append(f"Improving Forward P/E ({fwd_pe:.1f} vs {pe:.1f})")
 
-        # 4. Safety (Debt & Cash Flow — skip D/E penalty for Banks/NBFCs)
         if not is_fin:
             if de is not None:
                 if de <= 0.5:
@@ -244,7 +307,6 @@ def analyze_fundamentals(symbol: str, pa_direction: str = None) -> dict:
         else:
             pros.append("Financial Sector (D/E ratio excluded)")
 
-        # 5. Ownership & Dividend
         if insider is not None and insider >= 0.45:
             score += 4
             pros.append(f"High Promoter/Insider Holding ({insider * 100:.1f}%)")
