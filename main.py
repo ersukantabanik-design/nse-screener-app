@@ -4,7 +4,9 @@ import io
 import math
 import os
 import re
+import textwrap
 import threading
+import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -170,8 +172,26 @@ def fetch_universe_symbols(universe_name: str, custom_text: str = "") -> list[st
 
 
 # ==============================================================================
-# 2. FUNDAMENTAL PROS & CONS ENGINE (PURE REQUESTS, CACHED, SECTOR-SMART)
+# 2. FUNDAMENTAL + PIOTROSKI F-SCORE (0-9) + QUARTERLY STUDY ENGINE
 # ==============================================================================
+TS_FIELDS = [
+    # Annual fields for Piotroski F-Score
+    "annualNetIncome",
+    "annualTotalAssets",
+    "annualOperatingCashFlow",
+    "annualLongTermDebt",
+    "annualCurrentAssets",
+    "annualCurrentLiabilities",
+    "annualOrdinarySharesNumber",
+    "annualGrossProfit",
+    "annualTotalRevenue",
+    # Quarterly fields for Quarterly Study
+    "quarterlyTotalRevenue",
+    "quarterlyOperatingIncome",
+    "quarterlyNetIncome",
+]
+
+
 def _raw(d: dict, key: str):
     if not isinstance(d, dict):
         return None
@@ -181,25 +201,231 @@ def _raw(d: dict, key: str):
     return val
 
 
-def _fetch_yf_fundamentals_raw(symbol: str) -> dict:
+def _fetch_yf_fundamentals_raw(symbol: str) -> tuple[dict, dict]:
+    """Fetches quoteSummary + annual/quarterly timeseries using pure requests."""
     ticker = to_yf_ticker(symbol)
-    modules = "summaryDetail,financialData,defaultKeyStatistics,assetProfile"
     s, crumb = get_yf_crumb_session()
-    params = {"modules": modules}
-    if crumb:
-        params["crumb"] = crumb
 
-    url = f"https://query2.finance.yahoo.com/v10/finance/quoteSummary/{ticker}"
-    resp = s.get(url, params=params, timeout=12)
+    # 1. quoteSummary
+    q_params = {"modules": "summaryDetail,financialData,defaultKeyStatistics,assetProfile"}
+    if crumb:
+        q_params["crumb"] = crumb
+    q_url = f"https://query2.finance.yahoo.com/v10/finance/quoteSummary/{ticker}"
+    resp = s.get(q_url, params=q_params, timeout=12)
     if resp.status_code in (401, 403):
         s, crumb = get_yf_crumb_session(force_refresh=True)
         if crumb:
-            params["crumb"] = crumb
-        resp = s.get(url, params=params, timeout=12)
+            q_params["crumb"] = crumb
+        resp = s.get(q_url, params=q_params, timeout=12)
     resp.raise_for_status()
-    data = resp.json()
-    res_list = data.get("quoteSummary", {}).get("result") or []
-    return res_list[0] if res_list else {}
+    q_list = resp.json().get("quoteSummary", {}).get("result") or []
+    summary_data = q_list[0] if q_list else {}
+
+    # 2. fundamentals-timeseries (last ~4 years for annual + 5+ quarters)
+    ts_map: dict[str, list[tuple[str, float]]] = {}
+    try:
+        now_ts = int(time.time())
+        start_ts = now_ts - int(4.2 * 365 * 86400)
+        ts_url = f"https://query2.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries/{ticker}"
+        ts_params = {"type": ",".join(TS_FIELDS), "period1": start_ts, "period2": now_ts}
+        ts_resp = s.get(ts_url, params=ts_params, timeout=12)
+        if ts_resp.status_code == 200:
+            items = ts_resp.json().get("timeseries", {}).get("result") or []
+            for item in items:
+                for k, v in item.items():
+                    if k in TS_FIELDS and isinstance(v, list):
+                        pts = []
+                        for p in v:
+                            if isinstance(p, dict) and p.get("asOfDate") and isinstance(p.get("reportedValue"), dict):
+                                rv = p["reportedValue"].get("raw")
+                                if rv is not None:
+                                    pts.append((str(p["asOfDate"]), float(rv)))
+                        pts.sort(key=lambda x: x[0])
+                        ts_map[k] = pts
+    except Exception:
+        pass
+
+    return summary_data, ts_map
+
+
+def _compute_piotroski(ts_map: dict, is_fin: bool) -> dict:
+    if is_fin:
+        return {"score": None, "max": 9, "label": "N/A (Financial Sector)", "details": []}
+
+    def last2(key):
+        pts = ts_map.get(key) or []
+        if len(pts) >= 2:
+            return pts[-1][1], pts[-2][1]
+        if len(pts) == 1:
+            return pts[-1][1], None
+        return None, None
+
+    ni_c, ni_p = last2("annualNetIncome")
+    ta_c, ta_p = last2("annualTotalAssets")
+    ocf_c, _ = last2("annualOperatingCashFlow")
+    ltd_c, ltd_p = last2("annualLongTermDebt")
+    ca_c, ca_p = last2("annualCurrentAssets")
+    cl_c, cl_p = last2("annualCurrentLiabilities")
+    sh_c, sh_p = last2("annualOrdinarySharesNumber")
+    gp_c, gp_p = last2("annualGrossProfit")
+    rev_c, rev_p = last2("annualTotalRevenue")
+
+    pts, total_checks = 0, 0
+
+    # 1. Positive ROA
+    roa_c = (ni_c / ta_c) if (ni_c is not None and ta_c and ta_c > 0) else None
+    roa_p = (ni_p / ta_p) if (ni_p is not None and ta_p and ta_p > 0) else None
+    if roa_c is not None:
+        total_checks += 1
+        if roa_c > 0:
+            pts += 1
+
+    # 2. Positive Operating Cash Flow
+    if ocf_c is not None:
+        total_checks += 1
+        if ocf_c > 0:
+            pts += 1
+
+    # 3. ROA Improved YoY
+    if roa_c is not None and roa_p is not None:
+        total_checks += 1
+        if roa_c > roa_p:
+            pts += 1
+
+    # 4. Quality of Earnings (OCF > Net Income)
+    if ocf_c is not None and ni_c is not None:
+        total_checks += 1
+        if ocf_c > ni_c:
+            pts += 1
+
+    # 5. Lower Long-Term Debt / Assets
+    if ta_c and ta_p and ta_c > 0 and ta_p > 0:
+        d_c = (ltd_c or 0.0) / ta_c
+        d_p = (ltd_p or 0.0) / ta_p
+        if ltd_c is not None or ltd_p is not None:
+            total_checks += 1
+            if d_c <= d_p:
+                pts += 1
+
+    # 6. Higher Current Ratio
+    if ca_c is not None and cl_c and ca_p is not None and cl_p and cl_c > 0 and cl_p > 0:
+        total_checks += 1
+        if (ca_c / cl_c) > (ca_p / cl_p):
+            pts += 1
+
+    # 7. No Share Dilution
+    if sh_c is not None and sh_p is not None and sh_p > 0:
+        total_checks += 1
+        if sh_c <= sh_p * 1.01:
+            pts += 1
+
+    # 8. Higher Gross Margin
+    if gp_c is not None and rev_c and gp_p is not None and rev_p and rev_c > 0 and rev_p > 0:
+        total_checks += 1
+        if (gp_c / rev_c) > (gp_p / rev_p):
+            pts += 1
+
+    # 9. Higher Asset Turnover
+    if rev_c is not None and ta_c and rev_p is not None and ta_p and ta_c > 0 and ta_p > 0:
+        total_checks += 1
+        if (rev_c / ta_c) > (rev_p / ta_p):
+            pts += 1
+
+    if total_checks < 4:
+        return {"score": None, "max": 9, "label": "N/A (Limited Annual Data)", "details": []}
+
+    scaled = round((pts / total_checks) * 9) if total_checks < 9 else pts
+    tag = "Strong" if scaled >= 7 else ("Moderate" if scaled >= 4 else "Weak")
+    return {
+        "score": scaled,
+        "max": 9,
+        "label": f"{scaled}/9 ({tag})",
+        "raw_checks": f"{pts}/{total_checks} tests passed",
+    }
+
+
+def _compute_quarterly_study(ts_map: dict) -> dict:
+    rev_pts = ts_map.get("quarterlyTotalRevenue") or []
+    op_pts = ts_map.get("quarterlyOperatingIncome") or []
+    ni_pts = ts_map.get("quarterlyNetIncome") or []
+
+    if len(rev_pts) < 2 and len(ni_pts) < 2:
+        return {"summary": "Quarterly Data: N/A", "pros": [], "cons": [], "bonus": 0}
+
+    def pct(curr, prev):
+        if curr is None or prev is None or prev == 0:
+            return None
+        return ((curr - prev) / abs(prev)) * 100.0
+
+    q_pros, q_cons = [], []
+    bonus = 0
+
+    latest_q_date = (rev_pts[-1][0] if rev_pts else ni_pts[-1][0])[:7]
+    rev_yoy = pct(rev_pts[-1][1], rev_pts[-5][1]) if len(rev_pts) >= 5 else None
+    rev_qoq = pct(rev_pts[-1][1], rev_pts[-2][1]) if len(rev_pts) >= 2 else None
+    ni_yoy = pct(ni_pts[-1][1], ni_pts[-5][1]) if len(ni_pts) >= 5 else None
+    ni_qoq = pct(ni_pts[-1][1], ni_pts[-2][1]) if len(ni_pts) >= 2 else None
+
+    # Operating Margin Trend
+    opm_now, opm_prev, opm_trend = None, None, ""
+    if op_pts and rev_pts:
+        rev_by_dt = {d: v for d, v in rev_pts}
+        op_dt, op_v = op_pts[-1]
+        if op_dt in rev_by_dt and rev_by_dt[op_dt] > 0:
+            opm_now = (op_v / rev_by_dt[op_dt]) * 100.0
+        if len(op_pts) >= 2:
+            op_dt2, op_v2 = op_pts[-2]
+            if op_dt2 in rev_by_dt and rev_by_dt[op_dt2] > 0:
+                opm_prev = (op_v2 / rev_by_dt[op_dt2]) * 100.0
+        if opm_now is not None and opm_prev is not None:
+            if opm_now > opm_prev + 0.5:
+                opm_trend = "Expanding"
+                bonus += 4
+                q_pros.append(f"Quarterly OPM Expanding ({opm_prev:.1f}% -> {opm_now:.1f}%)")
+            elif opm_now < opm_prev - 1.0:
+                opm_trend = "Shrinking"
+                bonus -= 4
+                q_cons.append(f"Quarterly OPM Shrinking ({opm_prev:.1f}% -> {opm_now:.1f}%)")
+            else:
+                opm_trend = "Stable"
+
+    if rev_yoy is not None:
+        if rev_yoy >= 15:
+            bonus += 5
+            q_pros.append(f"Qtr Revenue YoY +{rev_yoy:.1f}%")
+        elif rev_yoy < -5:
+            bonus -= 5
+            q_cons.append(f"Qtr Revenue YoY {rev_yoy:.1f}%")
+
+    if ni_yoy is not None:
+        if ni_yoy >= 20:
+            bonus += 6
+            q_pros.append(f"Qtr Profit YoY +{ni_yoy:.1f}%")
+        elif ni_yoy < -10:
+            bonus -= 6
+            q_cons.append(f"Qtr Profit YoY {ni_yoy:.1f}%")
+
+    # Consecutive 2-Quarter Profit Decline Check
+    if len(ni_pts) >= 3 and ni_pts[-1][1] < ni_pts[-2][1] < ni_pts[-3][1]:
+        bonus -= 5
+        q_cons.append("2 Consecutive Quarters of Falling Profit")
+    elif len(ni_pts) >= 3 and ni_pts[-1][1] > ni_pts[-2][1] > ni_pts[-3][1] and ni_pts[-1][1] > 0:
+        bonus += 4
+        q_pros.append("2 Consecutive Quarters of Rising Profit")
+
+    parts = [f"Qtr({latest_q_date})"]
+    if rev_yoy is not None:
+        parts.append(f"Rev YoY: {rev_yoy:+.1f}%")
+    elif rev_qoq is not None:
+        parts.append(f"Rev QoQ: {rev_qoq:+.1f}%")
+    if ni_yoy is not None:
+        parts.append(f"PAT YoY: {ni_yoy:+.1f}%")
+    if ni_qoq is not None:
+        parts.append(f"PAT QoQ: {ni_qoq:+.1f}%")
+    if opm_now is not None:
+        parts.append(f"OPM: {opm_now:.1f}% ({opm_trend or 'Flat'})")
+
+    return {"summary": " | ".join(parts), "pros": q_pros, "cons": q_cons, "bonus": bonus}
 
 
 def analyze_fundamentals(symbol: str, pa_direction: str = None) -> dict:
@@ -215,7 +441,7 @@ def analyze_fundamentals(symbol: str, pa_direction: str = None) -> dict:
         return {"symbol": sym, "error": "Fundamentals N/A for Indices."}
 
     try:
-        raw_data = _fetch_yf_fundamentals_raw(sym)
+        raw_data, ts_map = _fetch_yf_fundamentals_raw(sym)
         if not raw_data:
             return {"symbol": sym, "error": "No fundamental data available for this symbol."}
 
@@ -242,76 +468,94 @@ def analyze_fundamentals(symbol: str, pa_direction: str = None) -> dict:
         div_y = _raw(sd, "dividendYield")
         insider = _raw(ks, "heldPercentInsiders")
 
-        score = 50
+        piotroski = _compute_piotroski(ts_map, is_fin)
+        qtr = _compute_quarterly_study(ts_map)
+
+        score = 50 + qtr["bonus"]
         pros, cons = [], []
 
+        # Piotroski impact
+        p_sc = piotroski.get("score")
+        if p_sc is not None:
+            if p_sc >= 7:
+                score += 8
+                pros.append(f"Strong Piotroski F-Score: {p_sc}/9 (Improving Quality)")
+            elif p_sc <= 3:
+                score -= 10
+                cons.append(f"Weak Piotroski F-Score: {p_sc}/9 (Value Trap Risk)")
+
+        # Quarterly pros/cons
+        pros.extend(qtr["pros"])
+        cons.extend(qtr["cons"])
+
+        # Snapshot ratios
         if rev_g is not None:
             if rev_g >= 0.12:
-                score += 10
-                pros.append(f"Strong Revenue Growth: {rev_g * 100:.1f}% YoY")
+                score += 8
+                pros.append(f"Healthy Annual/TTM Rev Growth: {rev_g * 100:.1f}%")
             elif rev_g < 0:
-                score -= 10
-                cons.append(f"Shrinking Revenue: {rev_g * 100:.1f}% YoY")
+                score -= 8
+                cons.append(f"Shrinking Revenue: {rev_g * 100:.1f}%")
         if earn_g is not None:
             if earn_g >= 0.15:
-                score += 10
-                pros.append(f"Strong Profit Growth: {earn_g * 100:.1f}% YoY")
+                score += 8
+                pros.append(f"Strong Earnings Growth: {earn_g * 100:.1f}%")
             elif earn_g < 0:
-                score -= 10
-                cons.append(f"Declining Earnings: {earn_g * 100:.1f}% YoY")
+                score -= 8
+                cons.append(f"Declining Earnings: {earn_g * 100:.1f}%")
 
         if roe is not None:
             if roe >= 0.15:
-                score += 12
-                pros.append(f"High Capital Efficiency (ROE {roe * 100:.1f}%)")
+                score += 10
+                pros.append(f"High ROE ({roe * 100:.1f}%)")
             elif roe < 0.08:
-                score -= 10
-                cons.append(f"Weak ROE ({roe * 100:.1f}%)")
+                score -= 8
+                cons.append(f"Low ROE ({roe * 100:.1f}%)")
         if op_m is not None:
             if op_m >= 0.15:
-                score += 6
-                pros.append(f"Healthy Operating Margin ({op_m * 100:.1f}%)")
+                score += 5
+                pros.append(f"Strong Operating Margin ({op_m * 100:.1f}%)")
             elif op_m < 0.05:
-                score -= 6
+                score -= 5
                 cons.append(f"Thin Operating Margin ({op_m * 100:.1f}%)")
 
         if pe is not None and pe > 0:
             if pe <= 25:
-                score += 8
-                pros.append(f"Reasonable Valuation (P/E {pe:.1f})")
+                score += 6
+                pros.append(f"Reasonable P/E ({pe:.1f})")
             elif pe > 60:
-                score -= 10
+                score -= 8
                 cons.append(f"Expensive Valuation (P/E {pe:.1f})")
             if fwd_pe is not None and 0 < fwd_pe < pe * 0.9:
-                score += 4
-                pros.append(f"Improving Forward P/E ({fwd_pe:.1f} vs {pe:.1f})")
+                score += 3
+                pros.append(f"Improving Forward P/E ({fwd_pe:.1f})")
 
         if not is_fin:
             if de is not None:
                 if de <= 0.5:
-                    score += 10
-                    pros.append(f"Low Debt / Clean Balance Sheet (D/E {de:.2f})")
+                    score += 8
+                    pros.append(f"Low Debt (D/E {de:.2f})")
                 elif de > 1.5:
-                    score -= 12
+                    score -= 10
                     cons.append(f"High Debt Risk (D/E {de:.2f})")
             if fcf is not None:
                 if fcf > 0:
-                    score += 6
+                    score += 5
                     pros.append("Positive Free Cash Flow")
                 else:
-                    score -= 8
+                    score -= 7
                     cons.append("Negative Free Cash Flow")
             if curr_r is not None and curr_r < 1.0:
                 score -= 5
                 cons.append(f"Tight Liquidity (Current Ratio {curr_r:.2f})")
         else:
-            pros.append("Financial Sector (D/E ratio excluded)")
+            pros.append("Financial Sector (D/E & Piotroski excluded)")
 
         if insider is not None and insider >= 0.45:
-            score += 4
+            score += 3
             pros.append(f"High Promoter/Insider Holding ({insider * 100:.1f}%)")
         if div_y is not None and div_y >= 0.015:
-            pros.append(f"Dividend Cushion ({div_y * 100:.2f}%)")
+            pros.append(f"Dividend Yield ({div_y * 100:.2f}%)")
 
         score = max(0, min(100, int(score)))
         grade = "Strong" if score >= 75 else ("Moderate" if score >= 50 else "Weak")
@@ -319,7 +563,6 @@ def analyze_fundamentals(symbol: str, pa_direction: str = None) -> dict:
         metrics = (
             f"Sector: {sector} | P/E: {f'{pe:.1f}' if pe else 'N/A'} | P/B: {f'{pb:.1f}' if pb else 'N/A'} | "
             f"ROE: {f'{roe*100:.1f}%' if roe is not None else 'N/A'} | "
-            f"RevG: {f'{rev_g*100:.1f}%' if rev_g is not None else 'N/A'} | "
             f"D/E: {'Excl.' if is_fin else (f'{de:.2f}' if de is not None else 'N/A')}"
         )
 
@@ -327,9 +570,11 @@ def analyze_fundamentals(symbol: str, pa_direction: str = None) -> dict:
             "symbol": sym,
             "score": score,
             "grade": grade,
+            "piotroski": piotroski,
+            "quarterly_summary": qtr["summary"],
             "metrics": metrics,
-            "pros": pros[:5],
-            "cons": cons[:5],
+            "pros": pros[:6],
+            "cons": cons[:6],
             "verdict": _build_techno_funda_verdict(score, pa_direction),
         }
         with _CACHE_LOCK:
@@ -358,42 +603,111 @@ def _build_techno_funda_verdict(f_score: int, pa_dir: str = None) -> str:
 def build_funda_summary_widget(res: dict) -> ft.Container:
     if res.get("error"):
         return ft.Container(
-            bgcolor="#1e293b",
-            border_radius=8,
-            padding=8,
+            bgcolor="#1e293b", border_radius=8, padding=8,
             content=ft.Text(res["error"], size=11.5, color=ft.Colors.AMBER_300),
         )
 
     sc = res["score"]
     badge_bg = "#15803d" if sc >= 75 else ("#b45309" if sc >= 50 else "#b91c1c")
+    pio = res.get("piotroski") or {}
+    pio_sc = pio.get("score")
+    pio_bg = "#15803d" if (pio_sc is not None and pio_sc >= 7) else ("#b45309" if (pio_sc is not None and pio_sc >= 4) else ("#b91c1c" if pio_sc is not None else "#334155"))
+    pio_lbl = f"PIOTROSKI: {pio.get('label', 'N/A')}"
+
     pros_txt = "\n".join([f"+ {p}" for p in res["pros"]]) if res["pros"] else "+ No major green flags"
     cons_txt = "\n".join([f"- {c}" for c in res["cons"]]) if res["cons"] else "- No major red flags"
 
     return ft.Container(
-        bgcolor="#0f172a",
-        border=ft.border.all(1, "#334155"),
-        border_radius=8,
-        padding=8,
-        content=ft.Column(
-            [
-                ft.Row(
-                    [
-                        ft.Container(
-                            bgcolor=badge_bg,
-                            border_radius=5,
-                            padding=ft.padding.symmetric(horizontal=7, vertical=2),
-                            content=ft.Text(f"FUNDAMENTAL: {sc}% ({res['grade']})", size=10.5, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
-                        ),
-                    ]
-                ),
-                ft.Text(res["verdict"], size=11.5, weight=ft.FontWeight.BOLD, color=ft.Colors.CYAN_300),
-                ft.Text(res["metrics"], size=10.5, color=ft.Colors.BLUE_GREY_300),
-                ft.Text(pros_txt, size=11, color=ft.Colors.GREEN_300),
-                ft.Text(cons_txt, size=11, color=ft.Colors.RED_300),
-            ],
-            spacing=4,
-        ),
+        bgcolor="#0f172a", border=ft.border.all(1, "#334155"), border_radius=8, padding=8,
+        content=ft.Column([
+            ft.Row([
+                ft.Container(bgcolor=badge_bg, border_radius=5, padding=ft.padding.symmetric(horizontal=7, vertical=2), content=ft.Text(f"FUNDAMENTAL: {sc}% ({res['grade']})", size=10.5, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE)),
+                ft.Container(bgcolor=pio_bg, border_radius=5, padding=ft.padding.symmetric(horizontal=7, vertical=2), content=ft.Text(pio_lbl, size=10.5, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE)),
+            ], wrap=True, spacing=6),
+            ft.Text(res["verdict"], size=11.5, weight=ft.FontWeight.BOLD, color=ft.Colors.CYAN_300),
+            ft.Text(res.get("quarterly_summary", "Quarterly Data: N/A"), size=10.5, weight=ft.FontWeight.BOLD, color=ft.Colors.AMBER_300),
+            ft.Text(res["metrics"], size=10.5, color=ft.Colors.BLUE_GREY_300),
+            ft.Text(pros_txt, size=11, color=ft.Colors.GREEN_300),
+            ft.Text(cons_txt, size=11, color=ft.Colors.RED_300),
+        ], spacing=4),
     )
+
+
+def render_fundamental_card_png(res: dict, target_width_px: int = 1200, dark_mode: bool = True) -> bytes:
+    """Renders Fundamental Score + Piotroski + Quarterly Study + Pros/Cons as a crisp PNG card."""
+    bg = "#0b1220" if dark_mode else "#f8fafc"
+    fg = "#e2e8f0" if dark_mode else "#0f172a"
+    sub_c = "#94a3b8" if dark_mode else "#475569"
+    pro_c = "#4ade80" if dark_mode else "#15803d"
+    con_c = "#f87171" if dark_mode else "#b91c1c"
+    accent = "#38bdf8" if dark_mode else "#0369a1"
+    amber = "#fbbf24" if dark_mode else "#b45309"
+
+    dpi = 115
+    fig_w = max(8.0, target_width_px / dpi)
+    pros = res.get("pros") or ["No major green flags"]
+    cons = res.get("cons") or ["No major red flags"]
+    max_lines = max(len(pros), len(cons))
+    fig_h = 2.05 + max_lines * 0.28
+
+    fig = Figure(figsize=(fig_w, fig_h), dpi=dpi, facecolor=bg)
+    FigureCanvasAgg(fig)
+    ax = fig.add_axes([0, 0, 1, 1])
+    ax.set_facecolor(bg)
+    ax.set_xlim(0, 1)
+    ax.set_ylim(0, 1)
+    ax.axis("off")
+
+    # Top divider line
+    ax.plot([0.02, 0.98], [0.97, 0.97], color="#334155", linewidth=1.2)
+
+    pio_lbl = (res.get("piotroski") or {}).get("label", "N/A")
+    sc = res.get("score", 0)
+    sc_col = "#22c55e" if sc >= 75 else ("#f59e0b" if sc >= 50 else "#ef4444")
+
+    ax.text(0.025, 0.91, f"FUNDAMENTAL STUDY: {res.get('symbol', '')}", color=fg, fontsize=11.5, fontweight="bold", va="top")
+    ax.text(0.42, 0.91, f"Score: {sc}% ({res.get('grade', '')})", color=sc_col, fontsize=11, fontweight="bold", va="top")
+    ax.text(0.68, 0.91, f"Piotroski F-Score: {pio_lbl}", color=amber, fontsize=10.5, fontweight="bold", va="top")
+
+    ax.text(0.025, 0.80, f"Verdict: {res.get('verdict', '')}", color=accent, fontsize=9.8, fontweight="bold", va="top")
+    ax.text(0.025, 0.71, res.get("quarterly_summary", "Quarterly Data: N/A"), color=amber, fontsize=9.2, fontweight="bold", va="top")
+    ax.text(0.025, 0.62, res.get("metrics", ""), color=sub_c, fontsize=8.8, va="top")
+
+    ax.text(0.025, 0.51, "PROS (Green Flags):", color=pro_c, fontsize=9.5, fontweight="bold", va="top")
+    ax.text(0.515, 0.51, "CONS (Red Flags):", color=con_c, fontsize=9.5, fontweight="bold", va="top")
+
+    y_step = 0.43 / max(max_lines, 1)
+    for i, p in enumerate(pros):
+        short_p = textwrap.shorten(f"+ {p}", width=56, placeholder="...")
+        ax.text(0.025, 0.44 - i * y_step, short_p, color=pro_c, fontsize=8.6, va="top")
+    for i, c in enumerate(cons):
+        short_c = textwrap.shorten(f"- {c}", width=56, placeholder="...")
+        ax.text(0.515, 0.44 - i * y_step, short_c, color=con_c, fontsize=8.6, va="top")
+
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=dpi, facecolor=bg)
+    return buf.getvalue()
+
+
+def stitch_chart_and_funda(chart_png_bytes: bytes, funda_res: dict, dark_mode: bool = True) -> bytes:
+    """Stitches the Fundamental Study PNG card directly below the Technical Chart PNG."""
+    if not funda_res or funda_res.get("error"):
+        return chart_png_bytes
+    try:
+        top_img = PILImage.open(io.BytesIO(chart_png_bytes)).convert("RGB")
+        card_bytes = render_fundamental_card_png(funda_res, target_width_px=top_img.width, dark_mode=dark_mode)
+        bot_img = PILImage.open(io.BytesIO(card_bytes)).convert("RGB")
+        if bot_img.width != top_img.width:
+            new_h = int(bot_img.height * (top_img.width / bot_img.width))
+            bot_img = bot_img.resize((top_img.width, new_h), PILImage.Resampling.LANCZOS)
+        combined = PILImage.new("RGB", (top_img.width, top_img.height + bot_img.height), (15, 23, 42) if dark_mode else (255, 255, 255))
+        combined.paste(top_img, (0, 0))
+        combined.paste(bot_img, (0, top_img.height))
+        out = io.BytesIO()
+        combined.save(out, format="PNG")
+        return out.getvalue()
+    except Exception:
+        return chart_png_bytes
 
 
 # ==============================================================================
@@ -1066,6 +1380,7 @@ def main(page: ft.Page):
         "oi_summary_df": pd.DataFrame(), "oi_full_df": pd.DataFrame(), "oi_tech_map": {},
         "oi_date": datetime.date.today().strftime("%d%m%Y"), "export_dir": get_default_export_dir(),
         "dark_chart": True, "include_monthly": False, "show_ema": True, "show_sr": True, "show_levels": True,
+        "export_with_funda": True,
         "scan_matches": [], "pa_cache": {}, "chart_cache": {}, "feed_refs": {},
         "review_mode": "feed", "current_idx": 0, "shortlisted": {}, "ignored": set(),
         "current_png": None, "current_symbol": None,
@@ -1080,14 +1395,14 @@ def main(page: ft.Page):
     help_dialog = ft.AlertDialog(
         title=ft.Text("Quick App Guide", weight=ft.FontWeight.BOLD, size=16),
         content=ft.Column(
-            scroll=ft.ScrollMode.AUTO, height=320, spacing=8,
+            scroll=ft.ScrollMode.AUTO, height=340, spacing=8,
             controls=[
                 ft.Text("1. Screener Tab:", weight=ft.FontWeight.BOLD, color=ft.Colors.CYAN_300),
-                ft.Text("• Run Stock Scan: Scans selected NIFTY list for Long & Short setups.\n• Check Fundamentals (Matched): Fetches Fundamental Score + Pros & Cons for matched stocks.\n• Export PDF & PNGs: Saves all selected charts as PDF + PNG images.", size=12),
+                ft.Text("• Run Stock Scan: Scans selected NIFTY list for Long & Short setups.\n• Check Fundamentals (Matched): Fetches Fundamental Score, Piotroski F-Score (0-9), Quarterly Study & Pros/Cons.\n• Export PDF & PNGs: Stitches the Fundamental Study below each technical chart in both PNG & PDF.", size=12),
                 ft.Text("2. Smart OI Tab:", weight=ft.FontWeight.BOLD, color=ft.Colors.AMBER_300),
                 ft.Text("• Auto-Fetch NSE OI / Upload OI ZIP/CSV: Loads F&O Option Chain.\n• Check Bull/Bear Bias: Tags F&O stocks using 1D EMA & RSI.", size=12),
                 ft.Text("3. Swing PA Tab:", weight=ft.FontWeight.BOLD, color=ft.Colors.PURPLE_300),
-                ft.Text("• Scan Price Action: Scans NIFTY 500 / ALL NSE directly.\n• Check Fundamentals: Shows Fundamental Score, Pros & Cons for the selected stock.\n• Save Trade Plan (.TXT): Exports Trade Plan + Fundamentals to Downloads.", size=12),
+                ft.Text("• Scan Price Action: Scans NIFTY 500 / ALL NSE directly.\n• Check Fundamentals: Shows Fundamental Score, Piotroski F-Score, Quarterly Study & Pros/Cons.\n• Save Trade Plan (.TXT): Exports Trade Plan + Fundamentals to Downloads.", size=12),
             ],
         ),
         actions=[ft.TextButton("Got it", on_click=lambda _: page.close(help_dialog))],
@@ -1200,14 +1515,16 @@ def main(page: ft.Page):
         pa_dir = "LONG" if cl_dir_dd.value == "Long (Buy)" else "SHORT"
         with _UI_LOCK:
             cl_funda_holder.visible = True
-            cl_funda_holder.content = ft.Row([ft.ProgressRing(width=16, height=16), ft.Text(f"Loading fundamentals for {sym}...", size=11.5, color=ft.Colors.AMBER_300)])
+            cl_funda_holder.content = ft.Row([ft.ProgressRing(width=16, height=16), ft.Text(f"Loading fundamentals, Piotroski & quarterly data for {sym}...", size=11.5, color=ft.Colors.AMBER_300)])
             page.update()
 
         def worker():
             res = analyze_fundamentals(sym, pa_direction=pa_dir)
             if not res.get("error"):
+                pio_lbl = (res.get("piotroski") or {}).get("label", "N/A")
                 state["last_funda_text"] = (
-                    f"Score: {res['score']}% ({res['grade']}) | {res['verdict']}\n{res['metrics']}\n"
+                    f"Score: {res['score']}% ({res['grade']}) | Piotroski: {pio_lbl}\n"
+                    f"Verdict: {res['verdict']}\n{res.get('quarterly_summary', '')}\n{res['metrics']}\n"
                     f"Pros: {', '.join(res['pros'])}\nCons: {', '.join(res['cons'])}"
                 )
             with _UI_LOCK:
@@ -1340,7 +1657,7 @@ def main(page: ft.Page):
             with open(fpath, "w", encoding="utf-8") as f:
                 f.write("=== NSE TRENDING OI — SWING TRADE PLAN ===\n" + state["last_trade_plan"] + "\n\n")
                 if state["last_funda_text"]:
-                    f.write("=== FUNDAMENTAL PROS & CONS ===\n" + state["last_funda_text"] + "\n\n")
+                    f.write("=== FUNDAMENTAL, PIOTROSKI & QUARTERLY STUDY ===\n" + state["last_funda_text"] + "\n\n")
                 f.write("Confirmed Price Action Rules:\n" + ("\n".join(checked) if checked else "None checked"))
             cl_status.value = f"Saved Trade Plan: {fpath}"
         except Exception as ex:
@@ -1455,7 +1772,7 @@ def main(page: ft.Page):
         funda_box = state["feed_refs"][sym][2]
         with _UI_LOCK:
             funda_box.visible = True
-            funda_box.content = ft.Row([ft.ProgressRing(width=14, height=14), ft.Text(f"Checking {sym} fundamentals...", size=11, color=ft.Colors.AMBER_300)])
+            funda_box.content = ft.Row([ft.ProgressRing(width=14, height=14), ft.Text(f"Checking {sym} fundamentals, Piotroski & quarterly...", size=11, color=ft.Colors.AMBER_300)])
             page.update()
 
         def worker():
@@ -1471,7 +1788,7 @@ def main(page: ft.Page):
             chart_status.value = "Run a Stock Scan first, then check fundamentals on matched stocks."
             page.update()
             return
-        chart_status.value = f"Checking Fundamentals (Pros & Cons) for {len(state['scan_matches'])} matched stocks..."
+        chart_status.value = f"Checking Fundamentals, Piotroski & Quarterly for {len(state['scan_matches'])} stocks..."
         page.update()
 
         def worker():
@@ -1493,7 +1810,7 @@ def main(page: ft.Page):
                             chart_status.value = f"Fundamentals checked: {done}/{total} matched stocks."
                             page.update()
             with _UI_LOCK:
-                chart_status.value = f"Done! Fundamentals (Pros & Cons) loaded for {total} matched stocks."
+                chart_status.value = f"Done! Fundamentals + Piotroski + Quarterly loaded for {total} stocks (ready for stitched PDF/PNG export)."
                 page.update()
 
         threading.Thread(target=worker, daemon=True).start()
@@ -1688,21 +2005,43 @@ def main(page: ft.Page):
             chart_status.value = "Check 'Select / Save for PDF' on at least 1 chart first."
             page.update()
             return
-        out_dir = state["export_dir"]
-        dt_tag = datetime.datetime.now().strftime("%d%m%Y_%H%M")
-        out_pdf = os.path.join(out_dir, f"NSE_Shortlisted_{dt_tag}.pdf")
-        try:
-            os.makedirs(out_dir, exist_ok=True)
-            imgs = []
-            for sym, png_bytes in state["shortlisted"].items():
-                with open(os.path.join(out_dir, f"{sym}_{dt_tag}.png"), "wb") as f:
-                    f.write(png_bytes)
-                imgs.append(PILImage.open(io.BytesIO(png_bytes)).convert("RGB"))
-            imgs[0].save(out_pdf, save_all=True, append_images=imgs[1:])
-            chart_status.value = f"Saved PDF + {len(imgs)} PNGs in:\n{out_dir}"
-        except Exception as ex:
-            chart_status.value = f"Export error: {ex}. Tap 'Export Folder' -> Downloads."
+        items = list(state["shortlisted"].items())
+        chart_status.value = f"Building stitched Technical + Fundamental PDF & PNGs ({len(items)} charts)..."
         page.update()
+
+        def worker():
+            out_dir = state["export_dir"]
+            dt_tag = datetime.datetime.now().strftime("%d%m%Y_%H%M")
+            out_pdf = os.path.join(out_dir, f"NSE_TechnoFunda_{dt_tag}.pdf")
+            try:
+                os.makedirs(out_dir, exist_ok=True)
+                imgs = []
+                for idx, (sym, png_bytes) in enumerate(items, 1):
+                    clean_sym = sym.replace("_OI", "")
+                    final_png = png_bytes
+                    if state["export_with_funda"] and clean_sym not in INDICES_LIST and not sym.endswith("_OI"):
+                        with _UI_LOCK:
+                            chart_status.value = f"Stitching Fundamentals ({idx}/{len(items)}): {clean_sym}..."
+                            page.update()
+                        pa_dir = (state["pa_cache"].get(clean_sym) or {}).get("direction")
+                        funda_res = analyze_fundamentals(clean_sym, pa_direction=pa_dir)
+                        final_png = stitch_chart_and_funda(png_bytes, funda_res, dark_mode=state["dark_chart"])
+
+                    with open(os.path.join(out_dir, f"{sym}_{dt_tag}.png"), "wb") as f:
+                        f.write(final_png)
+                    imgs.append(PILImage.open(io.BytesIO(final_png)).convert("RGB"))
+
+                imgs[0].save(out_pdf, save_all=True, append_images=imgs[1:])
+                with _UI_LOCK:
+                    chart_status.value = f"Saved Techno-Funda PDF + {len(imgs)} PNGs in:\n{out_dir}"
+            except Exception as ex:
+                with _UI_LOCK:
+                    chart_status.value = f"Export error: {ex}. Tap 'Export Folder' -> Downloads."
+            finally:
+                with _UI_LOCK:
+                    page.update()
+
+        threading.Thread(target=worker, daemon=True).start()
 
     # ==========================================================================
     # VIEW 1: SCREENER
@@ -1762,6 +2101,7 @@ def main(page: ft.Page):
     ema_sw = ft.Switch(label="EMA Lines", value=True, on_change=lambda e: state.update({"show_ema": e.control.value}))
     sr_sw = ft.Switch(label="S/R Zones", value=True, on_change=lambda e: state.update({"show_sr": e.control.value}))
     dark_sw = ft.Switch(label="Dark Mode", value=True, on_change=lambda e: state.update({"dark_chart": e.control.value}))
+    export_funda_sw = ft.Switch(label="Stitch Funda in Export", value=True, on_change=lambda e: state.update({"export_with_funda": e.control.value}))
     scan_status = ft.Text("Tap 'Run Stock Scan' to find Long & Short swing setups.", size=12, color=ft.Colors.BLUE_GREY_300)
     scan_progress = ft.ProgressBar(value=0, visible=False)
     stop_btn = ft.OutlinedButton("Stop Scan", icon=ft.Icons.STOP, visible=False, on_click=lambda _: state.update({"stop_scan": True}))
@@ -2111,6 +2451,7 @@ def main(page: ft.Page):
                 ft.OutlinedButton("Clear Selection", on_click=on_clear_shortlist),
                 ft.OutlinedButton("Export Folder", icon=ft.Icons.FOLDER_OPEN, on_click=lambda _: folder_picker.get_directory_path()),
                 ft.ElevatedButton("Export PDF & PNGs", icon=ft.Icons.PICTURE_AS_PDF, bgcolor="#15803d", color=ft.Colors.WHITE, on_click=on_export_pdf_and_images),
+                export_funda_sw,
                 shortlist_badge,
             ], wrap=True, spacing=6),
             chart_status, flip_container, feed_column,
