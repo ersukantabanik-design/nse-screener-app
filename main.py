@@ -1032,7 +1032,7 @@ def generate_oi_bar_chart_png(
 
 
 # ==============================================================================
-# 5. FLET MOBILE-SAFE UI (ALL BUTTONS VISIBLE + WORKING PREVIEW + PA SCANNER)
+# 5. FLET MOBILE-SAFE UI (CRASH-PROOF FEED CARDS + SELECT/UNSELECT + PA SCAN)
 # ==============================================================================
 def main(page: ft.Page):
     page.title = "NSE Trending OI"
@@ -1071,12 +1071,9 @@ def main(page: ft.Page):
     chart_executor = ThreadPoolExecutor(max_workers=3)
 
     def make_chart_image(b64: str) -> ft.Image:
-        # No border_radius (prevents Android Flet grey-box bug)
-        w = min(int(page.width - 36), 900) if page.width else 350
         return ft.Image(
             src_base64=b64,
-            width=w,
-            fit=ft.ImageFit.FIT_WIDTH,
+            fit=ft.ImageFit.CONTAIN,
             gapless_playback=True,
         )
 
@@ -1202,7 +1199,6 @@ def main(page: ft.Page):
             verdict_card.border = ft.border.all(1, "#ef4444")
         page.update()
 
-    # Mobile-safe wrapped checkboxes (prevents right-side text clipping)
     cl_controls = []
     for key, lbl, wt in checklist_defs:
         cb = ft.Checkbox(value=False, on_change=update_cl_score)
@@ -1609,16 +1605,20 @@ def main(page: ft.Page):
         page.update()
 
     def add_feed_card_and_prerender(sym: str, note: str, pa: dict):
+        """
+        Crash-proof Feed Card (NO expand=True inside wrap=True!).
+        Shows live chart preview + Select/Unselect checkbox for PDF export.
+        """
         chart_holder = ft.Container(
             alignment=ft.alignment.center,
             padding=ft.padding.symmetric(vertical=6),
             content=ft.Row(
-                [ft.ProgressRing(width=18, height=18), ft.Text(f"Rendering {sym} chart...", size=11, color=ft.Colors.BLUE_GREY_300)],
+                [ft.ProgressRing(width=18, height=18), ft.Text(f"Loading {sym} chart...", size=11, color=ft.Colors.BLUE_GREY_300)],
                 alignment=ft.MainAxisAlignment.CENTER,
             ),
         )
         chk_ctrl = ft.Checkbox(
-            label="Include in PDF",
+            label="Select / Save for PDF",
             value=sym in state["shortlisted"],
             on_change=lambda e, s=sym: toggle_shortlist_symbol(s, e.control.value),
         )
@@ -1627,10 +1627,11 @@ def main(page: ft.Page):
         is_long = (pa.get("direction") == "LONG")
         dir_bg = "#15803d" if is_long else "#b91c1c"
         lvl_line = (
-            f"Entry: ₹{pa['entry']:,.1f}  |  SL: ₹{pa['sl']:,.1f}  |  T1: ₹{pa['t1']:,.1f}  |  T2: ₹{pa['t2']:,.1f}"
+            f"Entry: ₹{pa['entry']:,.1f} | SL: ₹{pa['sl']:,.1f} | T1: ₹{pa['t1']:,.1f} | T2: ₹{pa['t2']:,.1f}"
             if pa else ""
         )
 
+        # Clean 2-row header: NEVER mix expand=True with wrap=True in Flutter/Flet!
         card = ft.Container(
             bgcolor="#111827",
             border=ft.border.all(1, "#1e293b"),
@@ -1640,43 +1641,43 @@ def main(page: ft.Page):
                 [
                     ft.Row(
                         [
-                            ft.Column(
-                                [
-                                    ft.Row(
-                                        [
-                                            ft.Text(sym, size=14.5, weight=ft.FontWeight.BOLD, color="#f8fafc"),
-                                            ft.Container(
-                                                bgcolor=dir_bg,
-                                                border_radius=5,
-                                                padding=ft.padding.symmetric(horizontal=6, vertical=2),
-                                                content=ft.Text(f"{pa.get('direction', '')} {pa.get('score', 0)}% ({pa.get('grade', '')})", size=10, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
-                                            ),
-                                        ],
-                                        spacing=6,
-                                    ),
-                                    ft.Text(note, size=10.5, color=ft.Colors.CYAN_300),
-                                    ft.Text(lvl_line, size=11, weight=ft.FontWeight.BOLD, color=ft.Colors.AMBER_300),
-                                ],
-                                spacing=2,
-                                expand=True,
+                            ft.Text(sym, size=15, weight=ft.FontWeight.BOLD, color="#f8fafc"),
+                            ft.Container(
+                                bgcolor=dir_bg,
+                                border_radius=5,
+                                padding=ft.padding.symmetric(horizontal=6, vertical=2),
+                                content=ft.Text(
+                                    f"{pa.get('direction', '')} {pa.get('score', 0)}% ({pa.get('grade', '')})",
+                                    size=10,
+                                    weight=ft.FontWeight.BOLD,
+                                    color=ft.Colors.WHITE,
+                                ),
                             ),
+                        ],
+                        spacing=8,
+                    ),
+                    ft.Text(note, size=10.5, color=ft.Colors.CYAN_300),
+                    ft.Text(lvl_line, size=11, weight=ft.FontWeight.BOLD, color=ft.Colors.AMBER_300),
+                    ft.Row(
+                        [
+                            chk_ctrl,
                             ft.ElevatedButton(
                                 "Open in Checklist",
                                 icon=ft.Icons.CHECK_CIRCLE,
                                 bgcolor="#7c3aed",
                                 color=ft.Colors.WHITE,
                                 height=32,
-                                style=ft.ButtonStyle(padding=ft.padding.symmetric(horizontal=8, vertical=0)),
+                                style=ft.ButtonStyle(padding=ft.padding.symmetric(horizontal=10, vertical=0)),
                                 on_click=lambda e, s=sym: send_to_checklist(s),
                             ),
-                            chk_ctrl,
                         ],
-                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                         wrap=True,
+                        spacing=8,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
                     chart_holder,
                 ],
-                spacing=6,
+                spacing=4,
             ),
         )
         with _UI_LOCK:
@@ -1870,7 +1871,7 @@ def main(page: ft.Page):
 
     def on_export_pdf_and_images(e):
         if not state["shortlisted"]:
-            chart_status.value = "Check 'Include in PDF' on at least 1 chart first."
+            chart_status.value = "Check 'Select / Save for PDF' on at least 1 chart first."
             page.update()
             return
         out_dir = state["export_dir"]
