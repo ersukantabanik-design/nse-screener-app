@@ -43,7 +43,7 @@ UNIVERSE_URLS = {
 }
 
 UNIVERSE_CACHE: dict[str, list[str]] = {}
-OHLCV_CACHE: dict[tuple[str, str, str], pd.DataFrame] = {}
+OHLCV_CACHE: dict[tuple, pd.DataFrame] = {}
 FUNDA_CACHE: dict[str, dict] = {}
 _CACHE_LOCK = threading.Lock()
 _UI_LOCK = threading.Lock()
@@ -85,7 +85,6 @@ def get_yf_session() -> requests.Session:
 
 
 def get_yf_crumb_session(force_refresh: bool = False):
-    """Lightweight pure-requests Yahoo Finance crumb session (no yfinance needed)."""
     global _YF_CRUMB_SESSION, _YF_CRUMB
     with _CRUMB_LOCK:
         if _YF_CRUMB_SESSION is not None and _YF_CRUMB and not force_refresh:
@@ -175,20 +174,10 @@ def fetch_universe_symbols(universe_name: str, custom_text: str = "") -> list[st
 # 2. FUNDAMENTAL + PIOTROSKI F-SCORE (0-9) + QUARTERLY STUDY ENGINE
 # ==============================================================================
 TS_FIELDS = [
-    # Annual fields for Piotroski F-Score
-    "annualNetIncome",
-    "annualTotalAssets",
-    "annualOperatingCashFlow",
-    "annualLongTermDebt",
-    "annualCurrentAssets",
-    "annualCurrentLiabilities",
-    "annualOrdinarySharesNumber",
-    "annualGrossProfit",
-    "annualTotalRevenue",
-    # Quarterly fields for Quarterly Study
-    "quarterlyTotalRevenue",
-    "quarterlyOperatingIncome",
-    "quarterlyNetIncome",
+    "annualNetIncome", "annualTotalAssets", "annualOperatingCashFlow",
+    "annualLongTermDebt", "annualCurrentAssets", "annualCurrentLiabilities",
+    "annualOrdinarySharesNumber", "annualGrossProfit", "annualTotalRevenue",
+    "quarterlyTotalRevenue", "quarterlyOperatingIncome", "quarterlyNetIncome",
 ]
 
 
@@ -196,17 +185,13 @@ def _raw(d: dict, key: str):
     if not isinstance(d, dict):
         return None
     val = d.get(key)
-    if isinstance(val, dict):
-        return val.get("raw")
-    return val
+    return val.get("raw") if isinstance(val, dict) else val
 
 
 def _fetch_yf_fundamentals_raw(symbol: str) -> tuple[dict, dict]:
-    """Fetches quoteSummary + annual/quarterly timeseries using pure requests."""
     ticker = to_yf_ticker(symbol)
     s, crumb = get_yf_crumb_session()
 
-    # 1. quoteSummary
     q_params = {"modules": "summaryDetail,financialData,defaultKeyStatistics,assetProfile"}
     if crumb:
         q_params["crumb"] = crumb
@@ -221,17 +206,14 @@ def _fetch_yf_fundamentals_raw(symbol: str) -> tuple[dict, dict]:
     q_list = resp.json().get("quoteSummary", {}).get("result") or []
     summary_data = q_list[0] if q_list else {}
 
-    # 2. fundamentals-timeseries (last ~4 years for annual + 5+ quarters)
     ts_map: dict[str, list[tuple[str, float]]] = {}
     try:
         now_ts = int(time.time())
         start_ts = now_ts - int(4.2 * 365 * 86400)
         ts_url = f"https://query2.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries/{ticker}"
-        ts_params = {"type": ",".join(TS_FIELDS), "period1": start_ts, "period2": now_ts}
-        ts_resp = s.get(ts_url, params=ts_params, timeout=12)
+        ts_resp = s.get(ts_url, params={"type": ",".join(TS_FIELDS), "period1": start_ts, "period2": now_ts}, timeout=12)
         if ts_resp.status_code == 200:
-            items = ts_resp.json().get("timeseries", {}).get("result") or []
-            for item in items:
+            for item in (ts_resp.json().get("timeseries", {}).get("result") or []):
                 for k, v in item.items():
                     if k in TS_FIELDS and isinstance(v, list):
                         pts = []
@@ -250,7 +232,7 @@ def _fetch_yf_fundamentals_raw(symbol: str) -> tuple[dict, dict]:
 
 def _compute_piotroski(ts_map: dict, is_fin: bool) -> dict:
     if is_fin:
-        return {"score": None, "max": 9, "label": "N/A (Financial Sector)", "details": []}
+        return {"score": None, "max": 9, "label": "N/A (Financial Sector)"}
 
     def last2(key):
         pts = ts_map.get(key) or []
@@ -271,84 +253,56 @@ def _compute_piotroski(ts_map: dict, is_fin: bool) -> dict:
     rev_c, rev_p = last2("annualTotalRevenue")
 
     pts, total_checks = 0, 0
-
-    # 1. Positive ROA
     roa_c = (ni_c / ta_c) if (ni_c is not None and ta_c and ta_c > 0) else None
     roa_p = (ni_p / ta_p) if (ni_p is not None and ta_p and ta_p > 0) else None
     if roa_c is not None:
         total_checks += 1
         if roa_c > 0:
             pts += 1
-
-    # 2. Positive Operating Cash Flow
     if ocf_c is not None:
         total_checks += 1
         if ocf_c > 0:
             pts += 1
-
-    # 3. ROA Improved YoY
     if roa_c is not None and roa_p is not None:
         total_checks += 1
         if roa_c > roa_p:
             pts += 1
-
-    # 4. Quality of Earnings (OCF > Net Income)
     if ocf_c is not None and ni_c is not None:
         total_checks += 1
         if ocf_c > ni_c:
             pts += 1
-
-    # 5. Lower Long-Term Debt / Assets
-    if ta_c and ta_p and ta_c > 0 and ta_p > 0:
-        d_c = (ltd_c or 0.0) / ta_c
-        d_p = (ltd_p or 0.0) / ta_p
-        if ltd_c is not None or ltd_p is not None:
-            total_checks += 1
-            if d_c <= d_p:
-                pts += 1
-
-    # 6. Higher Current Ratio
+    if ta_c and ta_p and ta_c > 0 and ta_p > 0 and (ltd_c is not None or ltd_p is not None):
+        total_checks += 1
+        if ((ltd_c or 0.0) / ta_c) <= ((ltd_p or 0.0) / ta_p):
+            pts += 1
     if ca_c is not None and cl_c and ca_p is not None and cl_p and cl_c > 0 and cl_p > 0:
         total_checks += 1
         if (ca_c / cl_c) > (ca_p / cl_p):
             pts += 1
-
-    # 7. No Share Dilution
     if sh_c is not None and sh_p is not None and sh_p > 0:
         total_checks += 1
         if sh_c <= sh_p * 1.01:
             pts += 1
-
-    # 8. Higher Gross Margin
     if gp_c is not None and rev_c and gp_p is not None and rev_p and rev_c > 0 and rev_p > 0:
         total_checks += 1
         if (gp_c / rev_c) > (gp_p / rev_p):
             pts += 1
-
-    # 9. Higher Asset Turnover
     if rev_c is not None and ta_c and rev_p is not None and ta_p and ta_c > 0 and ta_p > 0:
         total_checks += 1
         if (rev_c / ta_c) > (rev_p / ta_p):
             pts += 1
 
     if total_checks < 4:
-        return {"score": None, "max": 9, "label": "N/A (Limited Annual Data)", "details": []}
-
+        return {"score": None, "max": 9, "label": "N/A (Limited Annual Data)"}
     scaled = round((pts / total_checks) * 9) if total_checks < 9 else pts
     tag = "Strong" if scaled >= 7 else ("Moderate" if scaled >= 4 else "Weak")
-    return {
-        "score": scaled,
-        "max": 9,
-        "label": f"{scaled}/9 ({tag})",
-        "raw_checks": f"{pts}/{total_checks} tests passed",
-    }
+    return {"score": scaled, "max": 9, "label": f"{scaled}/9 ({tag})"}
 
 
 def _compute_quarterly_study(ts_map: dict) -> dict:
     rev_pts = ts_map.get("quarterlyTotalRevenue") or []
     op_pts = ts_map.get("quarterlyOperatingIncome") or []
     ni_pts = ts_map.get("quarterlyNetIncome") or []
-
     if len(rev_pts) < 2 and len(ni_pts) < 2:
         return {"summary": "Quarterly Data: N/A", "pros": [], "cons": [], "bonus": 0}
 
@@ -357,34 +311,26 @@ def _compute_quarterly_study(ts_map: dict) -> dict:
             return None
         return ((curr - prev) / abs(prev)) * 100.0
 
-    q_pros, q_cons = [], []
-    bonus = 0
-
+    q_pros, q_cons, bonus = [], [], 0
     latest_q_date = (rev_pts[-1][0] if rev_pts else ni_pts[-1][0])[:7]
     rev_yoy = pct(rev_pts[-1][1], rev_pts[-5][1]) if len(rev_pts) >= 5 else None
     rev_qoq = pct(rev_pts[-1][1], rev_pts[-2][1]) if len(rev_pts) >= 2 else None
     ni_yoy = pct(ni_pts[-1][1], ni_pts[-5][1]) if len(ni_pts) >= 5 else None
     ni_qoq = pct(ni_pts[-1][1], ni_pts[-2][1]) if len(ni_pts) >= 2 else None
 
-    # Operating Margin Trend
     opm_now, opm_prev, opm_trend = None, None, ""
     if op_pts and rev_pts:
         rev_by_dt = {d: v for d, v in rev_pts}
-        op_dt, op_v = op_pts[-1]
-        if op_dt in rev_by_dt and rev_by_dt[op_dt] > 0:
-            opm_now = (op_v / rev_by_dt[op_dt]) * 100.0
-        if len(op_pts) >= 2:
-            op_dt2, op_v2 = op_pts[-2]
-            if op_dt2 in rev_by_dt and rev_by_dt[op_dt2] > 0:
-                opm_prev = (op_v2 / rev_by_dt[op_dt2]) * 100.0
+        if op_pts[-1][0] in rev_by_dt and rev_by_dt[op_pts[-1][0]] > 0:
+            opm_now = (op_pts[-1][1] / rev_by_dt[op_pts[-1][0]]) * 100.0
+        if len(op_pts) >= 2 and op_pts[-2][0] in rev_by_dt and rev_by_dt[op_pts[-2][0]] > 0:
+            opm_prev = (op_pts[-2][1] / rev_by_dt[op_pts[-2][0]]) * 100.0
         if opm_now is not None and opm_prev is not None:
             if opm_now > opm_prev + 0.5:
-                opm_trend = "Expanding"
-                bonus += 4
+                opm_trend, bonus = "Expanding", bonus + 4
                 q_pros.append(f"Quarterly OPM Expanding ({opm_prev:.1f}% -> {opm_now:.1f}%)")
             elif opm_now < opm_prev - 1.0:
-                opm_trend = "Shrinking"
-                bonus -= 4
+                opm_trend, bonus = "Shrinking", bonus - 4
                 q_cons.append(f"Quarterly OPM Shrinking ({opm_prev:.1f}% -> {opm_now:.1f}%)")
             else:
                 opm_trend = "Stable"
@@ -396,7 +342,6 @@ def _compute_quarterly_study(ts_map: dict) -> dict:
         elif rev_yoy < -5:
             bonus -= 5
             q_cons.append(f"Qtr Revenue YoY {rev_yoy:.1f}%")
-
     if ni_yoy is not None:
         if ni_yoy >= 20:
             bonus += 6
@@ -405,7 +350,6 @@ def _compute_quarterly_study(ts_map: dict) -> dict:
             bonus -= 6
             q_cons.append(f"Qtr Profit YoY {ni_yoy:.1f}%")
 
-    # Consecutive 2-Quarter Profit Decline Check
     if len(ni_pts) >= 3 and ni_pts[-1][1] < ni_pts[-2][1] < ni_pts[-3][1]:
         bonus -= 5
         q_cons.append("2 Consecutive Quarters of Falling Profit")
@@ -424,7 +368,6 @@ def _compute_quarterly_study(ts_map: dict) -> dict:
         parts.append(f"PAT QoQ: {ni_qoq:+.1f}%")
     if opm_now is not None:
         parts.append(f"OPM: {opm_now:.1f}% ({opm_trend or 'Flat'})")
-
     return {"summary": " | ".join(parts), "pros": q_pros, "cons": q_cons, "bonus": bonus}
 
 
@@ -436,7 +379,6 @@ def analyze_fundamentals(symbol: str, pa_direction: str = None) -> dict:
         res = dict(cached)
         res["verdict"] = _build_techno_funda_verdict(res.get("score", 0), pa_direction)
         return res
-
     if sym in INDICES_LIST:
         return {"symbol": sym, "error": "Fundamentals N/A for Indices."}
 
@@ -445,36 +387,20 @@ def analyze_fundamentals(symbol: str, pa_direction: str = None) -> dict:
         if not raw_data:
             return {"symbol": sym, "error": "No fundamental data available for this symbol."}
 
-        sd = raw_data.get("summaryDetail") or {}
-        fd = raw_data.get("financialData") or {}
-        ks = raw_data.get("defaultKeyStatistics") or {}
-        ap = raw_data.get("assetProfile") or {}
-
-        sector = str(ap.get("sector") or "Unknown")
-        industry = str(ap.get("industry") or "")
+        sd, fd, ks, ap = raw_data.get("summaryDetail") or {}, raw_data.get("financialData") or {}, raw_data.get("defaultKeyStatistics") or {}, raw_data.get("assetProfile") or {}
+        sector, industry = str(ap.get("sector") or "Unknown"), str(ap.get("industry") or "")
         is_fin = ("financial" in sector.lower()) or ("bank" in industry.lower())
 
-        pe = _raw(sd, "trailingPE")
-        fwd_pe = _raw(sd, "forwardPE") or _raw(ks, "forwardPE")
-        pb = _raw(ks, "priceToBook")
-        roe = _raw(fd, "returnOnEquity")
-        op_m = _raw(fd, "operatingMargins")
-        rev_g = _raw(fd, "revenueGrowth")
-        earn_g = _raw(fd, "earningsGrowth")
+        pe, fwd_pe, pb = _raw(sd, "trailingPE"), _raw(sd, "forwardPE") or _raw(ks, "forwardPE"), _raw(ks, "priceToBook")
+        roe, op_m, rev_g, earn_g = _raw(fd, "returnOnEquity"), _raw(fd, "operatingMargins"), _raw(fd, "revenueGrowth"), _raw(fd, "earningsGrowth")
         de_raw = _raw(fd, "debtToEquity")
         de = (de_raw / 100.0) if (de_raw is not None and de_raw > 10) else de_raw
-        curr_r = _raw(fd, "currentRatio")
-        fcf = _raw(fd, "freeCashflow")
-        div_y = _raw(sd, "dividendYield")
-        insider = _raw(ks, "heldPercentInsiders")
+        curr_r, fcf, div_y, insider = _raw(fd, "currentRatio"), _raw(fd, "freeCashflow"), _raw(sd, "dividendYield"), _raw(ks, "heldPercentInsiders")
 
         piotroski = _compute_piotroski(ts_map, is_fin)
         qtr = _compute_quarterly_study(ts_map)
+        score, pros, cons = 50 + qtr["bonus"], list(qtr["pros"]), list(qtr["cons"])
 
-        score = 50 + qtr["bonus"]
-        pros, cons = [], []
-
-        # Piotroski impact
         p_sc = piotroski.get("score")
         if p_sc is not None:
             if p_sc >= 7:
@@ -484,15 +410,10 @@ def analyze_fundamentals(symbol: str, pa_direction: str = None) -> dict:
                 score -= 10
                 cons.append(f"Weak Piotroski F-Score: {p_sc}/9 (Value Trap Risk)")
 
-        # Quarterly pros/cons
-        pros.extend(qtr["pros"])
-        cons.extend(qtr["cons"])
-
-        # Snapshot ratios
         if rev_g is not None:
             if rev_g >= 0.12:
                 score += 8
-                pros.append(f"Healthy Annual/TTM Rev Growth: {rev_g * 100:.1f}%")
+                pros.append(f"Healthy Rev Growth: {rev_g * 100:.1f}%")
             elif rev_g < 0:
                 score -= 8
                 cons.append(f"Shrinking Revenue: {rev_g * 100:.1f}%")
@@ -503,7 +424,6 @@ def analyze_fundamentals(symbol: str, pa_direction: str = None) -> dict:
             elif earn_g < 0:
                 score -= 8
                 cons.append(f"Declining Earnings: {earn_g * 100:.1f}%")
-
         if roe is not None:
             if roe >= 0.15:
                 score += 10
@@ -518,7 +438,6 @@ def analyze_fundamentals(symbol: str, pa_direction: str = None) -> dict:
             elif op_m < 0.05:
                 score -= 5
                 cons.append(f"Thin Operating Margin ({op_m * 100:.1f}%)")
-
         if pe is not None and pe > 0:
             if pe <= 25:
                 score += 6
@@ -529,7 +448,6 @@ def analyze_fundamentals(symbol: str, pa_direction: str = None) -> dict:
             if fwd_pe is not None and 0 < fwd_pe < pe * 0.9:
                 score += 3
                 pros.append(f"Improving Forward P/E ({fwd_pe:.1f})")
-
         if not is_fin:
             if de is not None:
                 if de <= 0.5:
@@ -550,7 +468,6 @@ def analyze_fundamentals(symbol: str, pa_direction: str = None) -> dict:
                 cons.append(f"Tight Liquidity (Current Ratio {curr_r:.2f})")
         else:
             pros.append("Financial Sector (D/E & Piotroski excluded)")
-
         if insider is not None and insider >= 0.45:
             score += 3
             pros.append(f"High Promoter/Insider Holding ({insider * 100:.1f}%)")
@@ -559,23 +476,11 @@ def analyze_fundamentals(symbol: str, pa_direction: str = None) -> dict:
 
         score = max(0, min(100, int(score)))
         grade = "Strong" if score >= 75 else ("Moderate" if score >= 50 else "Weak")
-
-        metrics = (
-            f"Sector: {sector} | P/E: {f'{pe:.1f}' if pe else 'N/A'} | P/B: {f'{pb:.1f}' if pb else 'N/A'} | "
-            f"ROE: {f'{roe*100:.1f}%' if roe is not None else 'N/A'} | "
-            f"D/E: {'Excl.' if is_fin else (f'{de:.2f}' if de is not None else 'N/A')}"
-        )
-
+        metrics = f"Sector: {sector} | P/E: {f'{pe:.1f}' if pe else 'N/A'} | P/B: {f'{pb:.1f}' if pb else 'N/A'} | ROE: {f'{roe*100:.1f}%' if roe is not None else 'N/A'} | D/E: {'Excl.' if is_fin else (f'{de:.2f}' if de is not None else 'N/A')}"
         res = {
-            "symbol": sym,
-            "score": score,
-            "grade": grade,
-            "piotroski": piotroski,
-            "quarterly_summary": qtr["summary"],
-            "metrics": metrics,
-            "pros": pros[:6],
-            "cons": cons[:6],
-            "verdict": _build_techno_funda_verdict(score, pa_direction),
+            "symbol": sym, "score": score, "grade": grade, "piotroski": piotroski,
+            "quarterly_summary": qtr["summary"], "metrics": metrics,
+            "pros": pros[:6], "cons": cons[:6], "verdict": _build_techno_funda_verdict(score, pa_direction),
         }
         with _CACHE_LOCK:
             if len(FUNDA_CACHE) > 250:
@@ -602,27 +507,20 @@ def _build_techno_funda_verdict(f_score: int, pa_dir: str = None) -> str:
 
 def build_funda_summary_widget(res: dict) -> ft.Container:
     if res.get("error"):
-        return ft.Container(
-            bgcolor="#1e293b", border_radius=8, padding=8,
-            content=ft.Text(res["error"], size=11.5, color=ft.Colors.AMBER_300),
-        )
-
+        return ft.Container(bgcolor="#1e293b", border_radius=8, padding=8, content=ft.Text(res["error"], size=11.5, color=ft.Colors.AMBER_300))
     sc = res["score"]
     badge_bg = "#15803d" if sc >= 75 else ("#b45309" if sc >= 50 else "#b91c1c")
     pio = res.get("piotroski") or {}
     pio_sc = pio.get("score")
     pio_bg = "#15803d" if (pio_sc is not None and pio_sc >= 7) else ("#b45309" if (pio_sc is not None and pio_sc >= 4) else ("#b91c1c" if pio_sc is not None else "#334155"))
-    pio_lbl = f"PIOTROSKI: {pio.get('label', 'N/A')}"
-
     pros_txt = "\n".join([f"+ {p}" for p in res["pros"]]) if res["pros"] else "+ No major green flags"
     cons_txt = "\n".join([f"- {c}" for c in res["cons"]]) if res["cons"] else "- No major red flags"
-
     return ft.Container(
         bgcolor="#0f172a", border=ft.border.all(1, "#334155"), border_radius=8, padding=8,
         content=ft.Column([
             ft.Row([
                 ft.Container(bgcolor=badge_bg, border_radius=5, padding=ft.padding.symmetric(horizontal=7, vertical=2), content=ft.Text(f"FUNDAMENTAL: {sc}% ({res['grade']})", size=10.5, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE)),
-                ft.Container(bgcolor=pio_bg, border_radius=5, padding=ft.padding.symmetric(horizontal=7, vertical=2), content=ft.Text(pio_lbl, size=10.5, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE)),
+                ft.Container(bgcolor=pio_bg, border_radius=5, padding=ft.padding.symmetric(horizontal=7, vertical=2), content=ft.Text(f"PIOTROSKI: {pio.get('label', 'N/A')}", size=10.5, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE)),
             ], wrap=True, spacing=6),
             ft.Text(res["verdict"], size=11.5, weight=ft.FontWeight.BOLD, color=ft.Colors.CYAN_300),
             ft.Text(res.get("quarterly_summary", "Quarterly Data: N/A"), size=10.5, weight=ft.FontWeight.BOLD, color=ft.Colors.AMBER_300),
@@ -634,19 +532,13 @@ def build_funda_summary_widget(res: dict) -> ft.Container:
 
 
 def render_fundamental_card_png(res: dict, target_width_px: int = 1200, dark_mode: bool = True) -> bytes:
-    """Renders Fundamental Score + Piotroski + Quarterly Study + Pros/Cons as a crisp PNG card."""
-    bg = "#0b1220" if dark_mode else "#f8fafc"
-    fg = "#e2e8f0" if dark_mode else "#0f172a"
-    sub_c = "#94a3b8" if dark_mode else "#475569"
-    pro_c = "#4ade80" if dark_mode else "#15803d"
-    con_c = "#f87171" if dark_mode else "#b91c1c"
-    accent = "#38bdf8" if dark_mode else "#0369a1"
-    amber = "#fbbf24" if dark_mode else "#b45309"
+    bg, fg, sub_c = ("#0b1220", "#e2e8f0", "#94a3b8") if dark_mode else ("#f8fafc", "#0f172a", "#475569")
+    pro_c, con_c = ("#4ade80", "#f87171") if dark_mode else ("#15803d", "#b91c1c")
+    accent, amber = ("#38bdf8", "#fbbf24") if dark_mode else ("#0369a1", "#b45309")
 
     dpi = 115
     fig_w = max(8.0, target_width_px / dpi)
-    pros = res.get("pros") or ["No major green flags"]
-    cons = res.get("cons") or ["No major red flags"]
+    pros, cons = res.get("pros") or ["No major green flags"], res.get("cons") or ["No major red flags"]
     max_lines = max(len(pros), len(cons))
     fig_h = 2.05 + max_lines * 0.28
 
@@ -658,9 +550,7 @@ def render_fundamental_card_png(res: dict, target_width_px: int = 1200, dark_mod
     ax.set_ylim(0, 1)
     ax.axis("off")
 
-    # Top divider line
     ax.plot([0.02, 0.98], [0.97, 0.97], color="#334155", linewidth=1.2)
-
     pio_lbl = (res.get("piotroski") or {}).get("label", "N/A")
     sc = res.get("score", 0)
     sc_col = "#22c55e" if sc >= 75 else ("#f59e0b" if sc >= 50 else "#ef4444")
@@ -668,21 +558,17 @@ def render_fundamental_card_png(res: dict, target_width_px: int = 1200, dark_mod
     ax.text(0.025, 0.91, f"FUNDAMENTAL STUDY: {res.get('symbol', '')}", color=fg, fontsize=11.5, fontweight="bold", va="top")
     ax.text(0.42, 0.91, f"Score: {sc}% ({res.get('grade', '')})", color=sc_col, fontsize=11, fontweight="bold", va="top")
     ax.text(0.68, 0.91, f"Piotroski F-Score: {pio_lbl}", color=amber, fontsize=10.5, fontweight="bold", va="top")
-
     ax.text(0.025, 0.80, f"Verdict: {res.get('verdict', '')}", color=accent, fontsize=9.8, fontweight="bold", va="top")
     ax.text(0.025, 0.71, res.get("quarterly_summary", "Quarterly Data: N/A"), color=amber, fontsize=9.2, fontweight="bold", va="top")
     ax.text(0.025, 0.62, res.get("metrics", ""), color=sub_c, fontsize=8.8, va="top")
-
     ax.text(0.025, 0.51, "PROS (Green Flags):", color=pro_c, fontsize=9.5, fontweight="bold", va="top")
     ax.text(0.515, 0.51, "CONS (Red Flags):", color=con_c, fontsize=9.5, fontweight="bold", va="top")
 
     y_step = 0.43 / max(max_lines, 1)
     for i, p in enumerate(pros):
-        short_p = textwrap.shorten(f"+ {p}", width=56, placeholder="...")
-        ax.text(0.025, 0.44 - i * y_step, short_p, color=pro_c, fontsize=8.6, va="top")
+        ax.text(0.025, 0.44 - i * y_step, textwrap.shorten(f"+ {p}", width=56, placeholder="..."), color=pro_c, fontsize=8.6, va="top")
     for i, c in enumerate(cons):
-        short_c = textwrap.shorten(f"- {c}", width=56, placeholder="...")
-        ax.text(0.515, 0.44 - i * y_step, short_c, color=con_c, fontsize=8.6, va="top")
+        ax.text(0.515, 0.44 - i * y_step, textwrap.shorten(f"- {c}", width=56, placeholder="..."), color=con_c, fontsize=8.6, va="top")
 
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=dpi, facecolor=bg)
@@ -690,16 +576,13 @@ def render_fundamental_card_png(res: dict, target_width_px: int = 1200, dark_mod
 
 
 def stitch_chart_and_funda(chart_png_bytes: bytes, funda_res: dict, dark_mode: bool = True) -> bytes:
-    """Stitches the Fundamental Study PNG card directly below the Technical Chart PNG."""
     if not funda_res or funda_res.get("error"):
         return chart_png_bytes
     try:
         top_img = PILImage.open(io.BytesIO(chart_png_bytes)).convert("RGB")
-        card_bytes = render_fundamental_card_png(funda_res, target_width_px=top_img.width, dark_mode=dark_mode)
-        bot_img = PILImage.open(io.BytesIO(card_bytes)).convert("RGB")
+        bot_img = PILImage.open(io.BytesIO(render_fundamental_card_png(funda_res, top_img.width, dark_mode))).convert("RGB")
         if bot_img.width != top_img.width:
-            new_h = int(bot_img.height * (top_img.width / bot_img.width))
-            bot_img = bot_img.resize((top_img.width, new_h), PILImage.Resampling.LANCZOS)
+            bot_img = bot_img.resize((top_img.width, int(bot_img.height * (top_img.width / bot_img.width))), PILImage.Resampling.LANCZOS)
         combined = PILImage.new("RGB", (top_img.width, top_img.height + bot_img.height), (15, 23, 42) if dark_mode else (255, 255, 255))
         combined.paste(top_img, (0, 0))
         combined.paste(bot_img, (0, top_img.height))
@@ -756,8 +639,7 @@ def analyze_swing_price_action(symbol: str, df_1d: pd.DataFrame = None, df_1w: p
 
     h_now, h_prev = float(high.tail(10).max()), float(high.iloc[-20:-10].max())
     l_now, l_prev = float(low.tail(10).min()), float(low.iloc[-20:-10].min())
-    is_hh_hl = bool((h_now > h_prev) and (l_now > l_prev))
-    is_lh_ll = bool((h_now < h_prev) and (l_now < l_prev))
+    is_hh_hl, is_lh_ll = bool((h_now > h_prev) and (l_now > l_prev)), bool((h_now < h_prev) and (l_now < l_prev))
 
     c_rng = float(high.iloc[-1] - low.iloc[-1])
     body = abs(float(close.iloc[-1] - open_p.iloc[-1]))
@@ -772,11 +654,9 @@ def analyze_swing_price_action(symbol: str, df_1d: pd.DataFrame = None, df_1w: p
             bull_pats.append("Hammer")
         if (u_wick > 2 * body) and (l_wick < body * 0.5):
             bear_pats.append("ShootingStar")
-        if (close.iloc[-1] > open_p.iloc[-1]) and (close.iloc[-2] < open_p.iloc[-2]) and \
-           (close.iloc[-1] >= open_p.iloc[-2]) and (open_p.iloc[-1] <= close.iloc[-2]):
+        if (close.iloc[-1] > open_p.iloc[-1]) and (close.iloc[-2] < open_p.iloc[-2]) and (close.iloc[-1] >= open_p.iloc[-2]) and (open_p.iloc[-1] <= close.iloc[-2]):
             bull_pats.append("BullEngulf")
-        if (close.iloc[-1] < open_p.iloc[-1]) and (close.iloc[-2] > open_p.iloc[-2]) and \
-           (close.iloc[-1] <= open_p.iloc[-2]) and (open_p.iloc[-1] >= close.iloc[-2]):
+        if (close.iloc[-1] < open_p.iloc[-1]) and (close.iloc[-2] > open_p.iloc[-2]) and (close.iloc[-1] <= open_p.iloc[-2]) and (open_p.iloc[-1] >= close.iloc[-2]):
             bear_pats.append("BearEngulf")
         if (body / c_rng) >= 0.76:
             (bull_pats if close.iloc[-1] > open_p.iloc[-1] else bear_pats).append("Marubozu")
@@ -786,24 +666,16 @@ def analyze_swing_price_action(symbol: str, df_1d: pd.DataFrame = None, df_1w: p
 
     weights = {"structure": 15, "zone": 15, "mtf": 15, "candle": 10, "breakout": 15, "volume": 10, "ema_rsi": 10, "rr_check": 10}
     long_checks = {
-        "structure": is_hh_hl,
-        "zone": bool((ltp <= sup_20 * 1.05) or (ltp > res_60)),
-        "mtf": bool(rsi_d >= 55 and rsi_w >= 55),
-        "candle": len(bull_pats) > 0,
+        "structure": is_hh_hl, "zone": bool((ltp <= sup_20 * 1.05) or (ltp > res_60)),
+        "mtf": bool(rsi_d >= 55 and rsi_w >= 55), "candle": len(bull_pats) > 0,
         "breakout": bool((ltp > res_60 or close.iloc[-1] > open_p.iloc[-1]) and u_wick_ratio < 0.35),
-        "volume": vol_spike,
-        "ema_rsi": bool(ltp > e22 > e50 and rsi_d >= 58),
-        "rr_check": True,
+        "volume": vol_spike, "ema_rsi": bool(ltp > e22 > e50 and rsi_d >= 58), "rr_check": True,
     }
     short_checks = {
-        "structure": is_lh_ll,
-        "zone": bool((ltp >= res_20 * 0.95) or (ltp < sup_60)),
-        "mtf": bool(rsi_d <= 45 and rsi_w <= 45),
-        "candle": len(bear_pats) > 0,
+        "structure": is_lh_ll, "zone": bool((ltp >= res_20 * 0.95) or (ltp < sup_60)),
+        "mtf": bool(rsi_d <= 45 and rsi_w <= 45), "candle": len(bear_pats) > 0,
         "breakout": bool((ltp < sup_60 or close.iloc[-1] < open_p.iloc[-1]) and l_wick_ratio < 0.35),
-        "volume": vol_spike,
-        "ema_rsi": bool(ltp < e22 < e50 and rsi_d <= 42),
-        "rr_check": True,
+        "volume": vol_spike, "ema_rsi": bool(ltp < e22 < e50 and rsi_d <= 42), "rr_check": True,
     }
     long_score = sum(weights[k] for k, v in long_checks.items() if v)
     short_score = sum(weights[k] for k, v in short_checks.items() if v)
@@ -1118,11 +990,11 @@ def build_oi_summary_from_clean(clean_df: pd.DataFrame, target_symbols: list[str
 
 
 # ==============================================================================
-# 5. CRISP CHART ENGINE (LEFT-SIDE ENTRY / SL / TARGETS)
+# 5. OHLCV FETCHER + ADAPTIVE FIXED-RANGE VOLUME & DELTA PROFILE ENGINE
 # ==============================================================================
 def fetch_ohlcv(symbol: str, interval: str, period: str, use_cache: bool = True) -> pd.DataFrame:
     ticker = to_yf_ticker(symbol)
-    cache_key = (ticker, interval, period)
+    cache_key = ("range", ticker, interval, period)
     if use_cache:
         with _CACHE_LOCK:
             cached = OHLCV_CACHE.get(cache_key)
@@ -1145,7 +1017,7 @@ def fetch_ohlcv(symbol: str, interval: str, period: str, use_cache: bool = True)
         df = df.set_index("Date")
         if use_cache:
             with _CACHE_LOCK:
-                if len(OHLCV_CACHE) > 400:
+                if len(OHLCV_CACHE) > 450:
                     OHLCV_CACHE.clear()
                 OHLCV_CACHE[cache_key] = df
         return df
@@ -1153,11 +1025,141 @@ def fetch_ohlcv(symbol: str, interval: str, period: str, use_cache: bool = True)
         return pd.DataFrame()
 
 
+def fetch_ohlcv_range(symbol: str, interval: str, start_ts: int, end_ts: int) -> pd.DataFrame:
+    ticker = to_yf_ticker(symbol)
+    cache_key = ("p1p2", ticker, interval, start_ts // 3600, end_ts // 3600)
+    with _CACHE_LOCK:
+        cached = OHLCV_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+    try:
+        resp = get_yf_session().get(
+            f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}",
+            params={"period1": start_ts, "period2": end_ts, "interval": interval},
+            timeout=12,
+        )
+        resp.raise_for_status()
+        res = resp.json()["chart"]["result"][0]
+        ts = res.get("timestamp", [])
+        q = res["indicators"]["quote"][0]
+        if not ts:
+            return pd.DataFrame()
+        df = pd.DataFrame({
+            "Date": pd.to_datetime(ts, unit="s"),
+            "Open": q.get("open", []), "High": q.get("high", []),
+            "Low": q.get("low", []), "Close": q.get("close", []), "Volume": q.get("volume", []),
+        }).dropna(subset=["Open", "High", "Low", "Close"]).copy()
+        df["Volume"] = pd.to_numeric(df["Volume"], errors="coerce").fillna(0)
+        df = df.set_index("Date")
+        with _CACHE_LOCK:
+            if len(OHLCV_CACHE) > 450:
+                OHLCV_CACHE.clear()
+            OHLCV_CACHE[cache_key] = df
+        return df
+    except Exception:
+        return pd.DataFrame()
+
+
+def compute_adaptive_vol_delta_profile(
+    symbol: str,
+    df_visible: pd.DataFrame,
+    is_hourly: bool = False,
+    vp_from: str = "",
+    vp_to: str = "",
+    num_bins: int = 24,
+) -> dict:
+    """
+    Adaptive Fixed-Range Volume & Delta Profile:
+    - <= 55 days old: uses 5m candles for high-resolution intrabar delta
+    - <= 700 days old: uses 1H (60m) candles
+    - > 700 days old: uses 1D candles (works for any historical date range)
+    """
+    if df_visible is None or df_visible.empty or symbol.strip().upper() in INDICES_LIST:
+        return {}
+
+    now_dt = pd.Timestamp.utcnow().tz_localize(None)
+    start_dt = pd.Timestamp(df_visible.index[0]).tz_localize(None)
+    end_dt = pd.Timestamp(df_visible.index[-1]).tz_localize(None) + pd.Timedelta(days=1)
+
+    if not is_hourly:
+        if vp_from and vp_from.strip():
+            parsed_s = pd.to_datetime(vp_from.strip(), errors="coerce")
+            if pd.notnull(parsed_s):
+                start_dt = parsed_s.tz_localize(None)
+        if vp_to and vp_to.strip():
+            parsed_e = pd.to_datetime(vp_to.strip(), errors="coerce")
+            if pd.notnull(parsed_e):
+                end_dt = parsed_e.tz_localize(None) + pd.Timedelta(days=1)
+        if start_dt >= end_dt:
+            start_dt = pd.Timestamp(df_visible.index[0]).tz_localize(None)
+            end_dt = pd.Timestamp(df_visible.index[-1]).tz_localize(None) + pd.Timedelta(days=1)
+
+    days_ago = (now_dt - start_dt).days
+    p1 = max(0, int(start_dt.timestamp()))
+    p2 = max(p1 + 3600, int(min(end_dt, now_dt + pd.Timedelta(days=1)).timestamp()))
+
+    src_df = pd.DataFrame()
+    res_label = "1D"
+
+    if days_ago <= 55:
+        src_df = fetch_ohlcv_range(symbol, "5m", p1, p2)
+        res_label = "5m"
+    if src_df.empty and days_ago <= 700:
+        src_df = fetch_ohlcv_range(symbol, "60m", p1, p2)
+        res_label = "1H"
+    if src_df.empty:
+        src_df = fetch_ohlcv_range(symbol, "1d", p1, p2)
+        res_label = "1D"
+    if src_df.empty:
+        idx_naive = df_visible.index.tz_localize(None) if df_visible.index.tz is not None else df_visible.index
+        src_df = df_visible[(idx_naive >= start_dt) & (idx_naive <= end_dt)]
+        res_label = "1H" if is_hourly else "1D"
+
+    if src_df.empty or float(src_df["Volume"].sum()) <= 0:
+        return {}
+
+    h = src_df["High"].values.astype(float)
+    l = src_df["Low"].values.astype(float)
+    o = src_df["Open"].values.astype(float)
+    c = src_df["Close"].values.astype(float)
+    v = src_df["Volume"].values.astype(float)
+
+    min_p, max_p = float(np.nanmin(l)), float(np.nanmax(h))
+    if not np.isfinite(min_p) or not np.isfinite(max_p) or max_p <= min_p:
+        return {}
+
+    rng = h - l
+    buy_ratio = np.where(rng > 0, (c - l) / rng, np.where(c >= o, 0.7, 0.3))
+    deltas = v * (2.0 * buy_ratio - 1.0)
+    typ_p = (h + l + c) / 3.0
+
+    edges = np.linspace(min_p, max_p, num_bins + 1)
+    bin_idx = np.clip(np.digitize(typ_p, edges) - 1, 0, num_bins - 1)
+    vol_bins = np.zeros(num_bins, dtype=float)
+    delta_bins = np.zeros(num_bins, dtype=float)
+    np.add.at(vol_bins, bin_idx, v)
+    np.add.at(delta_bins, bin_idx, deltas)
+
+    centers = (edges[:-1] + edges[1:]) / 2.0
+    bin_h = float(edges[1] - edges[0]) * 0.84
+    poc_idx = int(np.argmax(vol_bins))
+
+    return {
+        "centers": centers,
+        "bin_h": bin_h,
+        "vols": vol_bins,
+        "deltas": delta_bins,
+        "poc": float(centers[poc_idx]),
+        "res_label": res_label,
+    }
+
+
 def plot_tf_panel(
     ax_p, ax_v, df: pd.DataFrame, title: str, max_bars: int = 120,
     ce_wall=None, pe_wall=None, ce_oi_val=0, pe_oi_val=0,
-    oi_profile_df: pd.DataFrame = None, ema_periods=(22, 50, 200),
-    show_ema=True, show_sr=True, trade_levels: dict = None, dark_mode=True,
+    oi_profile_df: pd.DataFrame = None, vp_profile: dict = None,
+    ema_periods=(22, 50, 200), show_ema=True, show_sr=True,
+    trade_levels: dict = None, dark_mode=True,
 ):
     bg = "#0f172a" if dark_mode else "#ffffff"
     fg = "#e2e8f0" if dark_mode else "#0f172a"
@@ -1218,8 +1220,27 @@ def plot_tf_panel(
             ax_p.axhline(t3, color="#10b981", linestyle=":", linewidth=1.1, alpha=0.85, zorder=5)
             ax_p.text(x_left, t3, f" T3(1:3): {t3:,.1f} ", color="#ffffff", backgroundcolor="#047857", fontsize=7.1, fontweight="bold", ha="left", va="center", zorder=7)
 
+    # Left-side Adaptive Volume & Delta Profile (when OI profile is not active)
     y_min, y_max = ax_p.get_ylim()
-    if oi_profile_df is not None and not oi_profile_df.empty:
+    has_oi = (oi_profile_df is not None and not oi_profile_df.empty)
+    if vp_profile and not has_oi:
+        max_v = float(np.max(vp_profile["vols"]))
+        if max_v > 0:
+            max_bar_w = max(n * 0.22, 10.0)
+            vp_col = "#64748b" if dark_mode else "#94a3b8"
+            for yc, vol_v, del_v in zip(vp_profile["centers"], vp_profile["vols"], vp_profile["deltas"]):
+                if y_min <= yc <= y_max and vol_v > 0:
+                    bw = (vol_v / max_v) * max_bar_w
+                    ax_p.barh(yc, bw, height=vp_profile["bin_h"], left=-1.4, color=vp_col, alpha=0.22, zorder=1)
+                    dbw = (abs(del_v) / max_v) * max_bar_w
+                    dcol = "#22c55e" if del_v >= 0 else "#ef4444"
+                    ax_p.barh(yc, dbw, height=vp_profile["bin_h"] * 0.52, left=-1.4, color=dcol, alpha=0.55, zorder=1.5)
+            poc = vp_profile["poc"]
+            if y_min <= poc <= y_max:
+                ax_p.axhline(poc, color="#eab308", linestyle="-.", linewidth=1.15, alpha=0.85, zorder=4)
+                ax_p.text(max_bar_w * 0.55, poc, f" POC({vp_profile['res_label']}): {poc:,.1f} ", color="#0f172a", backgroundcolor="#facc15", fontsize=7.0, fontweight="bold", ha="left", va="bottom", zorder=6)
+
+    if has_oi:
         vis_oi = oi_profile_df[(oi_profile_df["STRIKE"] >= y_min) & (oi_profile_df["STRIKE"] <= y_max)].copy()
         if not vis_oi.empty:
             max_oi = max(float(vis_oi["OI_LOTS"].max()), 1.0)
@@ -1247,7 +1268,8 @@ def plot_tf_panel(
         ax_p.axhline(pe_wall, color="#10b981", linestyle=":", linewidth=1.6, zorder=5)
         ax_p.text(0, pe_wall, f" MAX PE: {pe_wall:,.0f} ({fmt_oi(pe_oi_val)}) " if pe_oi_val else f" MAX PE: {pe_wall:,.0f} ", color="#ffffff", backgroundcolor="#047857", fontsize=8.0, fontweight="bold", ha="left", va="top", zorder=6)
 
-    ax_p.set_title(f"{title}  |  LTP: {c[-1]:,.2f}", color=fg, fontsize=10.5, fontweight="bold", loc="left", pad=4)
+    vp_tag = f" | VP/Delta({vp_profile['res_label']})" if (vp_profile and not has_oi) else ""
+    ax_p.set_title(f"{title}{vp_tag}  |  LTP: {c[-1]:,.2f}", color=fg, fontsize=10.2, fontweight="bold", loc="left", pad=4)
     ax_p.grid(True, color=grid_c, linewidth=0.5, alpha=0.8)
     ax_p.tick_params(colors=fg, labelsize=8.5)
     ax_p.yaxis.tick_right()
@@ -1279,13 +1301,21 @@ def plot_tf_panel(
 def generate_chart_png_bytes(
     symbol: str, ce_wall=None, pe_wall=None, ce_oi_val=0, pe_oi_val=0,
     oi_profile_df: pd.DataFrame = None, include_monthly=False, ema_periods=(22, 50, 200),
-    show_ema=True, show_sr=True, trade_levels: dict = None, show_levels=True, dark_mode=True,
+    show_ema=True, show_sr=True, trade_levels: dict = None, show_levels=True,
+    show_vp_delta=True, vp_from: str = "", vp_to: str = "", dark_mode=True,
 ) -> bytes:
     tfs = [("1H (Hourly + Vol)", "60m", "30d", 80), ("1D (Daily + Entry/SL/Target)", "1d", "2y", 125), ("1W (Weekly + Vol)", "1wk", "5y", 120)]
     if include_monthly:
         tfs.append(("1M (Monthly + Vol)", "1mo", "15y", 110))
     with ThreadPoolExecutor(max_workers=len(tfs)) as ex:
         dfs = list(ex.map(lambda item: fetch_ohlcv(symbol, item[1], item[2]), tfs))
+
+    vp_1h, vp_1d = {}, {}
+    if show_vp_delta and (oi_profile_df is None or oi_profile_df.empty):
+        if len(dfs) > 0 and not dfs[0].empty:
+            vp_1h = compute_adaptive_vol_delta_profile(symbol, dfs[0].tail(80), is_hourly=True)
+        if len(dfs) > 1 and not dfs[1].empty:
+            vp_1d = compute_adaptive_vol_delta_profile(symbol, dfs[1].tail(125), is_hourly=False, vp_from=vp_from, vp_to=vp_to)
 
     ratios = [x for _ in tfs for x in (3.3, 1.0)]
     bg = "#0f172a" if dark_mode else "#ffffff"
@@ -1298,10 +1328,12 @@ def generate_chart_png_bytes(
     fig.suptitle(f"{symbol.upper()}{lvl_txt}{oi_txt}", color="#f8fafc" if dark_mode else "#0f172a", fontsize=11, fontweight="bold", y=0.995)
 
     for idx, ((label, _, _, max_bars), df) in enumerate(zip(tfs, dfs)):
+        panel_vp = vp_1h if idx == 0 else (vp_1d if idx == 1 else {})
         plot_tf_panel(
             fig.add_subplot(gs[idx * 2, 0]), fig.add_subplot(gs[idx * 2 + 1, 0]), df, label,
             max_bars=max_bars, ce_wall=ce_wall, pe_wall=pe_wall, ce_oi_val=ce_oi_val, pe_oi_val=pe_oi_val,
-            oi_profile_df=oi_profile_df, ema_periods=ema_periods, show_ema=show_ema, show_sr=show_sr,
+            oi_profile_df=oi_profile_df, vp_profile=panel_vp, ema_periods=ema_periods,
+            show_ema=show_ema, show_sr=show_sr,
             trade_levels=(trade_levels if (show_levels and idx == 1) else None), dark_mode=dark_mode,
         )
     fig.subplots_adjust(left=0.035, right=0.91, top=0.95, bottom=0.035)
@@ -1379,8 +1411,8 @@ def main(page: ft.Page):
     state = {
         "oi_summary_df": pd.DataFrame(), "oi_full_df": pd.DataFrame(), "oi_tech_map": {},
         "oi_date": datetime.date.today().strftime("%d%m%Y"), "export_dir": get_default_export_dir(),
-        "dark_chart": True, "include_monthly": False, "show_ema": True, "show_sr": True, "show_levels": True,
-        "export_with_funda": True,
+        "dark_chart": True, "include_monthly": False, "show_ema": True, "show_sr": True,
+        "show_levels": True, "show_vp_delta": True, "export_with_funda": True,
         "scan_matches": [], "pa_cache": {}, "chart_cache": {}, "feed_refs": {},
         "review_mode": "feed", "current_idx": 0, "shortlisted": {}, "ignored": set(),
         "current_png": None, "current_symbol": None,
@@ -1398,11 +1430,11 @@ def main(page: ft.Page):
             scroll=ft.ScrollMode.AUTO, height=340, spacing=8,
             controls=[
                 ft.Text("1. Screener Tab:", weight=ft.FontWeight.BOLD, color=ft.Colors.CYAN_300),
-                ft.Text("• Run Stock Scan: Scans selected NIFTY list for Long & Short setups.\n• Check Fundamentals (Matched): Fetches Fundamental Score, Piotroski F-Score (0-9), Quarterly Study & Pros/Cons.\n• Export PDF & PNGs: Stitches the Fundamental Study below each technical chart in both PNG & PDF.", size=12),
+                ft.Text("• Run Stock Scan: Scans selected NIFTY list for Long & Short setups.\n• Vol/Delta + VP From/To: Plots Adaptive Volume & Delta Profile + POC on left side of 1H & 1D charts (auto-uses 5m/1H/1D).\n• Check Fundamentals (Matched): Fetches Fundamental Score, Piotroski F-Score (0-9), Quarterly Study & Pros/Cons.\n• Export PDF & PNGs: Stitches the Fundamental Study below each technical chart.", size=12),
                 ft.Text("2. Smart OI Tab:", weight=ft.FontWeight.BOLD, color=ft.Colors.AMBER_300),
                 ft.Text("• Auto-Fetch NSE OI / Upload OI ZIP/CSV: Loads F&O Option Chain.\n• Check Bull/Bear Bias: Tags F&O stocks using 1D EMA & RSI.", size=12),
                 ft.Text("3. Swing PA Tab:", weight=ft.FontWeight.BOLD, color=ft.Colors.PURPLE_300),
-                ft.Text("• Scan Price Action: Scans NIFTY 500 / ALL NSE directly.\n• Check Fundamentals: Shows Fundamental Score, Piotroski F-Score, Quarterly Study & Pros/Cons.\n• Save Trade Plan (.TXT): Exports Trade Plan + Fundamentals to Downloads.", size=12),
+                ft.Text("• Scan Price Action: Scans NIFTY 500 / ALL NSE directly.\n• Check Fundamentals: Shows Fundamental Score, Piotroski F-Score, Quarterly Study & Pros/Cons.", size=12),
             ],
         ),
         actions=[ft.TextButton("Got it", on_click=lambda _: page.close(help_dialog))],
@@ -1860,7 +1892,9 @@ def main(page: ft.Page):
                     oi_profile_df=get_symbol_oi_profile(sym, oi_expiry_dd.value),
                     include_monthly=state["include_monthly"], ema_periods=get_active_ema_periods(),
                     show_ema=state["show_ema"], show_sr=state["show_sr"],
-                    trade_levels=pa, show_levels=state["show_levels"], dark_mode=state["dark_chart"],
+                    trade_levels=pa, show_levels=state["show_levels"],
+                    show_vp_delta=state["show_vp_delta"], vp_from=vp_from_tf.value, vp_to=vp_to_tf.value,
+                    dark_mode=state["dark_chart"],
                 )
                 b64 = base64.b64encode(png).decode("utf-8")
                 state["chart_cache"][sym] = png
@@ -1907,7 +1941,9 @@ def main(page: ft.Page):
                     oi_profile_df=get_symbol_oi_profile(symbol, oi_expiry_dd.value),
                     include_monthly=state["include_monthly"], ema_periods=get_active_ema_periods(),
                     show_ema=state["show_ema"], show_sr=state["show_sr"],
-                    trade_levels=pa, show_levels=state["show_levels"], dark_mode=state["dark_chart"],
+                    trade_levels=pa, show_levels=state["show_levels"],
+                    show_vp_delta=state["show_vp_delta"], vp_from=vp_from_tf.value, vp_to=vp_to_tf.value,
+                    dark_mode=state["dark_chart"],
                 )
                 b64 = base64.b64encode(png).decode("utf-8")
                 state["chart_cache"][symbol], state["current_png"] = png, png
@@ -2052,6 +2088,8 @@ def main(page: ft.Page):
     custom_tickers_tf = ft.TextField(label="Custom Stocks (if CUSTOM selected)", hint_text="RELIANCE, TCS, SBIN", text_size=12)
     start_num_tf = ft.TextField(label="Start #", value="1", width=72, text_size=12)
     batch_size_tf = ft.TextField(label="Batch", value="30", width=72, text_size=12)
+    vp_from_tf = ft.TextField(label="VP From (YYYY-MM-DD)", hint_text="Auto", width=150, text_size=12)
+    vp_to_tf = ft.TextField(label="VP To (YYYY-MM-DD)", hint_text="Today", width=145, text_size=12)
 
     chk_pa_swing = ft.Checkbox(label="Auto Price Action Swing (Long/Short)", value=True)
     pa_min_score_tf = ft.TextField(label="Min Score %", value="60", width=95, text_size=12)
@@ -2096,6 +2134,7 @@ def main(page: ft.Page):
         controls=[ft.Container(padding=6, content=ft.Column([chk_vol_spike, ft.Row([vol_mult_tf, vol_period_tf], wrap=True, spacing=8)], spacing=6))],
     )
 
+    vp_sw = ft.Switch(label="Vol/Delta", value=True, on_change=lambda e: state.update({"show_vp_delta": e.control.value}))
     levels_sw = ft.Switch(label="Entry/SL Lines", value=True, on_change=lambda e: state.update({"show_levels": e.control.value}))
     monthly_sw = ft.Switch(label="1M Chart", value=False, on_change=lambda e: state.update({"include_monthly": e.control.value}))
     ema_sw = ft.Switch(label="EMA Lines", value=True, on_change=lambda e: state.update({"show_ema": e.control.value}))
@@ -2189,7 +2228,8 @@ def main(page: ft.Page):
         controls=[
             ft.Row([universe_dd, swing_mode_dd, match_mode_dd], spacing=6),
             custom_tickers_tf,
-            ft.Row([start_num_tf, batch_size_tf, levels_sw, monthly_sw, ema_sw, sr_sw, dark_sw], wrap=True, spacing=6),
+            ft.Row([start_num_tf, batch_size_tf, vp_from_tf, vp_to_tf], wrap=True, spacing=6),
+            ft.Row([vp_sw, levels_sw, monthly_sw, ema_sw, sr_sw, dark_sw], wrap=True, spacing=6),
             pa_tile, ema_tile, rsi_tile, bo_tile, vol_tile,
             ft.Row([ft.ElevatedButton("Run Stock Scan", icon=ft.Icons.BOLT, bgcolor="#2563eb", color=ft.Colors.WHITE, on_click=on_run_scan), stop_btn]),
             scan_progress, scan_status,
